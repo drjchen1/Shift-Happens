@@ -29,9 +29,12 @@
         if (!report) return;
 
         const esc = value => String(value == null ? '' : value)
-            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         const label = item => typeof item === 'string' ? item : (item.summary || item.name);
-        const hours = [...report.included, ...report.mrrOnly].reduce((sum, item) => sum + Number(item.required || 0), 0);
+        const included = report.included || [];
+        const mrrOnly = report.mrrOnly || [];
+        const hours = [...included, ...mrrOnly].reduce((sum, item) => sum + Number(item.required || 0), 0);
 
         const groups = [
             { title: 'Teaching TAs not found in any survey (only their class times are blocked)', items: report.teachingNoSurvey, warn: true,
@@ -46,8 +49,10 @@
             { title: 'Skipped: MA 15300 undergraduate instructors (no survey, no MRR)', items: report.skippedUndergrad },
             { title: 'Matched despite name differences', items: report.fuzzyMatches },
             { title: 'Repeat survey responses (latest kept)', items: report.duplicateResponses },
-            { title: 'Included teaching TAs', items: report.included.map(i => `${label(i)} \u2192 ${i.required} h`) },
-            { title: 'Included MRR-only TAs', items: report.mrrOnly.map(i => `${i.name} \u2192 ${i.required} h`) }
+            { title: 'Included teaching TAs', items: included.map(i => `${label(i)} \u2192 ${i.required} h`) },
+            { title: 'Included MRR-only TAs', items: mrrOnly.map(i => `${i.name} \u2192 ${i.required} h`) },
+            { title: 'Rows skipped or corrected in this CSV', items: report.singleFileIssues || [], warn: true,
+              hint: 'Fix these rows in the CSV (or edit the roster below) and re-upload if needed.' }
         ].filter(g => g.items && g.items.length);
 
         const warnCount = groups.filter(g => g.warn).reduce((n, g) => n + g.items.length, 0);
@@ -56,8 +61,8 @@
         box.innerHTML = `
             <div style="font-weight: 700; margin-bottom: 6px;">Import summary</div>
             <div style="color: var(--text-muted); margin-bottom: 8px;">
-                ${report.surveyResponses} survey responses (${report.surveyPeople} people) and ${report.sectionsRead} sections read &rarr;
-                <strong>${report.included.length}</strong> teaching TAs + <strong>${report.mrrOnly.length}</strong> MRR-only TAs,
+                ${report.surveyResponses || 0} survey responses (${report.surveyPeople || 0} people) and ${report.sectionsRead || 0} sections read &rarr;
+                <strong>${included.length}</strong> teaching TAs + <strong>${mrrOnly.length}</strong> MRR-only TAs,
                 ${hours} MRR hours in total.
                 ${warnCount
                     ? `<span style="color: #b45309; font-weight: 600;">${warnCount} item(s) need a look.</span>`

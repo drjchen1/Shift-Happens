@@ -34,10 +34,23 @@
                     course,
                     message: `${course} is required for every slot, but no instructor or MRR staff can cover it.`
                 });
+            } else if (qualified.length && allSlotIds.length) {
+                const uncoverableSlots = allSlotIds.filter(slotId =>
+                    !qualified.some(instructor => !(instructor.unavail || []).includes(slotId)));
+                if (uncoverableSlots.length) {
+                    issues.push({
+                        type: 'uncoverable-slots',
+                        course,
+                        slots: uncoverableSlots,
+                        message: `${course} cannot be covered in ${uncoverableSlots.length} slot(s) `
+                            + `(${uncoverableSlots.slice(0, 5).join(', ')}${uncoverableSlots.length > 5 ? ', …' : ''}) `
+                            + `— no qualified instructor or MRR staff is available then.`
+                    });
+                }
             }
         });
 
-        const hardBlocks = issues.filter(issue => issue.type === 'insufficient-availability' || issue.type === 'unserviceable-core-course');
+        const hardBlocks = issues.filter(issue => ['insufficient-availability', 'unserviceable-core-course', 'uncoverable-slots'].includes(issue.type));
         return {
             generatedAt: new Date().toISOString(),
             totalSlots: allSlotIds.length,

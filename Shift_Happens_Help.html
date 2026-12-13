@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="vendor/lucide.min.js"></script>
     <style>
         :root {
             --primary: #6366f1;
@@ -237,6 +237,9 @@
             font-weight: 600;
         }
 
+        @media (prefers-reduced-motion: reduce) {
+            * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+        }
         .footer {
             text-align: center;
             color: var(--text-muted);
@@ -248,7 +251,7 @@
 </head>
 
 <body>
-    <button class="theme-toggle-btn" onclick="toggleTheme()">
+    <button class="theme-toggle-btn" onclick="toggleTheme()" aria-label="Toggle light and dark theme">
         <i data-lucide="sun" id="theme-icon"></i>
         <span>Toggle Theme</span>
     </button>
@@ -272,7 +275,7 @@
                 <div class="card">
                     <i data-lucide="file-spreadsheet" style="width: 28px; height: 28px; color: var(--success);"></i>
                     <strong>Upload a Roster</strong>
-                    <p>Upload a consolidated <code>mrr_scheduler_input.csv</code> containing all instructors, hours, preferences, and unavailability. Select <strong>Try sample schedule</strong> for a small, math-themed practice roster.</p>
+                    <p>Upload a consolidated <code>mrr_scheduler_input.csv</code> containing all instructors, hours, preferences, and unavailability. Select <strong>Try sample schedule</strong> to load a small, math-themed practice roster directly (no download-and-reupload step when served over HTTP; opening the page from disk may download it instead — upload the downloaded file to continue).</p>
                 </div>
                 <div class="card">
                     <i data-lucide="sparkles" style="width: 28px; height: 28px; color: var(--accent);"></i>
@@ -389,6 +392,11 @@
             <h2><i data-lucide="grid"></i> 5. Interactive Schedule Grid & Controls</h2>
             <div class="grid-2">
                 <div class="card">
+                    <i data-lucide="mouse-pointer-click"></i>
+                    <strong>Click-to-Assign Hours (fastest for filling gaps)</strong>
+                    <p>If someone still needs hours, <strong>click their staff card in the sidebar</strong> (or use its <strong>Assign hours</strong> button). A window lists every active slot grouped by day: <strong>green = available</strong> (click once to assign), <strong>yellow/dashed = unavailable</strong> (blocked or teaching — shown, and clickable to assign as an override after a confirmation), and <strong>greyed = already assigned</strong>. Keep clicking to fill several hours; press <strong>Esc</strong> or the × to close. Overrides stay visible on the calendar with a <strong>⚠ conflict</strong> badge. This also works from the keyboard: Tab to a staff card, press Enter.</p>
+                </div>
+                <div class="card">
                     <i data-lucide="mouse-pointer-2"></i>
                     <strong>Live Drag & Drop</strong>
                     <p>Drag any staff card into a different slot. To remove an assignment without immediately replacing it, hover over its calendar card and select the <strong>×</strong> control. Schedule scores, hours, and gap alerts update instantly, and Undo restores the removal.</p>
@@ -406,7 +414,7 @@
                 <div class="card">
                     <i data-lucide="flame"></i>
                     <strong>Availability Heatmap</strong>
-                    <p>Toggle the heatmap to color-code slots from red (high conflict/low staff depth) to green (abundant staffing).</p>
+                    <p>Toggle the heatmap to color-code slots from red (high conflict/low staff depth) to green (abundant staffing). Hovering a slot also shows its exact depth as text (for example, “Staffing depth: 4 of 9 available”), so the colours are never the only signal.</p>
                 </div>
                 <div class="card">
                     <i data-lucide="maximize"></i>
@@ -415,13 +423,13 @@
                 </div>
                 <div class="card">
                     <i data-lucide="undo-2"></i>
-                    <strong>Infinite Undo</strong>
-                    <p>Safely revert any move, swap, or manual edit using the Undo button.</p>
+                    <strong>Undo &amp; Redo (50 steps)</strong>
+                    <p>Safely revert any move, swap, assignment, or manual edit using <strong>Undo</strong>, then re-apply it with <strong>Redo</strong>. History keeps the last 50 states in memory for the session.</p>
                 </div>
                 <div class="card">
                     <i data-lucide="users"></i>
                     <strong>Interactive Sidebar Roster</strong>
-                    <p>Hover over any staff to see scheduled slot tooltips, conflict tooltips, and cross-highlighting on the grid. Click a grid card to scroll to that staff member in the roster.</p>
+                    <p>Hover over any staff to see scheduled slot tooltips, conflict tooltips, and cross-highlighting on the grid. Click a grid card to scroll to that staff member in the roster. Use the <strong>filter box</strong> at the top of the sidebar to narrow the roster by name or course, and click a staff card (or its <strong>Assign hours</strong> button) to open the click-to-assign window for filling their remaining hours.</p>
                 </div>
             </div>
         </div>
@@ -462,7 +470,7 @@
                 <div class="card">
                     <i data-lucide="save"></i>
                     <strong>Save Session (.json)</strong>
-                    <p>Export your full schedule, roster, custom courses, and constraints as a <code>.json</code> file to archive or resume editing later. Instructor IDs are saved so people with the same display name remain distinct.</p>
+                    <p>Export your full schedule, roster, custom courses, and constraints as a <code>.json</code> file to archive or resume editing later. Instructor IDs are saved so people with the same display name remain distinct. <strong>Privacy:</strong> a saved session includes e-mail addresses and survey notes from the department import, so share it only with people who should see that information. The separate <strong>HTML export</strong> (below) contains only names, courses, and times.</p>
                 </div>
                 <div class="card">
                     <i data-lucide="download"></i>
@@ -477,27 +485,64 @@
             </div>
         </div>
 
+        <!-- Section 8: Privacy, Autosave, Keyboard & Troubleshooting -->
+        <div class="section">
+            <h2><i data-lucide="shield-check"></i> 8. Privacy, Autosave, Keyboard &amp; Troubleshooting</h2>
+            <div class="grid-2">
+                <div class="card">
+                    <i data-lucide="lock"></i>
+                    <strong>Your Files Never Leave the Browser</strong>
+                    <p>Shift Happens runs entirely on your device. CSVs and survey exports are read locally; nothing is uploaded to a server. Raw Qualtrics/UniTime exports contain phone numbers and PUIDs — the repository's <code>.gitignore</code> keeps files like those out of Git, and you should never commit them either.</p>
+                </div>
+                <div class="card">
+                    <i data-lucide="save"></i>
+                    <strong>Autosaved Draft (optional)</strong>
+                    <p>The start screen's <strong>Autosave</strong> checkbox (on by default) quietly saves a <em>redacted</em> copy of your work in this browser's local storage — e-mail addresses and survey notes are stripped — so a refresh or crash won't lose the session. Use <strong>Restore autosaved draft</strong> on the start screen to pick it back up, or <strong>Clear saved draft</strong> to erase it. Untick the box any time to opt out; starting a new session also clears it.</p>
+                </div>
+                <div class="card">
+                    <i data-lucide="keyboard"></i>
+                    <strong>Keyboard &amp; Accessibility</strong>
+                    <p>Every dialog can be closed with <strong>Esc</strong> and tabs are trapped inside open windows. Staff cards are focusable: Tab to one and press <strong>Enter</strong> to open its assign window, then Tab through the slots. Start-screen cards, course chips, and constraint chips respond to Enter/Space. Messages appear as dismissible toasts (no blocking browser popups), and animations honour your system's “reduce motion” setting.</p>
+                </div>
+                <div class="card">
+                    <i data-lucide="cloud-off"></i>
+                    <strong>Works Offline</strong>
+                    <p>The icon and CSV libraries are bundled with the app (<code>vendor/</code>), so opening <code>index.html</code> needs no network; web fonts simply fall back to system fonts offline. One exception: <strong>Try sample schedule</strong> fetches the sample file, which browsers block from a <code>file://</code> page — in that case it downloads the sample instead, and you upload it with <strong>Upload a roster</strong>. Serving the folder (for example <code>python3 -m http.server</code>, GitHub Pages, or any static host) makes the direct load work.</p>
+                </div>
+                <div class="card">
+                    <i data-lucide="settings-2"></i>
+                    <strong>Advanced: Department Hour Rules</strong>
+                    <p>On the Department Files screen, open <strong>Advanced: department hour rules</strong> to adjust MRR-only hours, rounding, the TA section-size and coordinator heuristics, and hours-per-section for each course — no code editing required. These settings affect only that import.</p>
+                </div>
+                <div class="card">
+                    <i data-lucide="sun"></i>
+                    <strong>Theme</strong>
+                    <p>Light/dark follows your choice, remembered on this device; with no saved choice it follows your operating system's colour-scheme preference.</p>
+                </div>
+            </div>
+        </div>
+
         <div class="footer">
             Shift Happens | Intelligent Academic & Clinical Staffing Dashboard
         </div>
     </div>
 
     <script>
-        lucide.createIcons();
+        if (window.lucide) lucide.createIcons();
         function toggleTheme() {
             const body = document.body;
             const current = body.getAttribute('data-theme') || 'light';
             const next = current === 'dark' ? 'light' : 'dark';
             body.setAttribute('data-theme', next);
             document.getElementById('theme-icon').setAttribute('data-lucide', next === 'dark' ? 'moon' : 'sun');
-            lucide.createIcons();
+            if (window.lucide) lucide.createIcons();
         }
 
         if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
             document.body.setAttribute('data-theme', 'dark');
             const icon = document.getElementById('theme-icon');
             if (icon) icon.setAttribute('data-lucide', 'moon');
-            lucide.createIcons();
+            if (window.lucide) lucide.createIcons();
         }
     </script>
 </body>

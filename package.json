@@ -4,6 +4,13 @@
   "version": "1.0.0",
   "description": "Smoke tests for Shift Happens scheduler",
   "scripts": {
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "test:e2e": "node tests/e2e/smoke.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "23.11.1"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

@@ -1,3 +1,24 @@
 node_modules/
 .DS_Store
 *.log
+
+# Raw department exports — contain PUIDs, phone numbers, and e-mail addresses.
+# Never commit them. Only the two known synthetic/anonymized samples are tracked.
+# (See README.md "Privacy" and SECURITY.md.)
+/*.csv
+!sample_math_practice.csv
+!anonymized_mrr_scheduler_input.csv
+*[Qq]ualtrics*.csv
+*[Uu]ni[Tt]ime*.csv
+*[Oo]fferings*.csv
+[Pp]eople*.csv
+[Tt]eaching*.csv
+[Mm][Rr][Rr]*.csv
+!anonymized_mrr_scheduler_input.csv
+
+# Saved sessions can contain e-mail addresses / survey notes (see "Save" export).
+# The in-browser autosave stays in localStorage and is never written to disk.
+/*.json
+!package.json
+!package-lock.json
+shift_happens_session_*.json

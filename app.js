@@ -74,6 +74,7 @@ class ShiftHappensScheduler {
             instructors: [], // Combined list of MRR && Primary instructors
             schedule: {},    // { day: { time: [staff] } }
             history: [],
+            redoStack: [],
             nextInstructorId: 1,
             config: {
                 halfHourCourses: ['MA 15800', 'MA 16010', 'MA 16020'],
@@ -176,6 +177,120 @@ class ShiftHappensScheduler {
             b2bYesBonus: b2b.yesBonus,
             b2bNoPenalty: b2b.noPenalty
         };
+    }
+
+    syncInstructorCounts() {
+        (this.state.instructors || []).forEach(inst => {
+            inst.assignments = Array.isArray(inst.assignments) ? inst.assignments : [];
+            inst.assigned = inst.assignments.length;
+        });
+    }
+
+    prefersReducedMotion() {
+        try {
+            return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+                && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // Single scoring implementation shared by initial assignment, fill-under-assigned,
+    // swap optimization, relocation, and quality checks. `options.entries` overrides the
+    // destination slot's current entries; `options.diversityEntries` overrides the entries
+    // considered for course diversity (used when the person is already in the slot);
+    // `options.includeCoverage === false` skips the core-coverage term.
+    scorePlacement(person, d, t, options = {}) {
+        const schedule = this.state.schedule;
+        const weights = this.getComputedWeights();
+        const entries = options.entries || (schedule[d] && schedule[d][t]) || [];
+        const assignments = options.assignments || person.assignments || [];
+        let score = (entries.length ** 2) * weights.balanceMultiplier;
+
+        const diversityEntries = options.diversityEntries || entries;
+        if (weights.diversityBonus > 0 && !diversityEntries.some(e => e.course === person.course)) {
+            score -= weights.diversityBonus;
+        }
+
+        if (options.includeCoverage !== false && !person.isMRR
+            && (weights.coverageNonMRRBonus > 0 || weights.coverageMRRBonus > 0)) {
+            const missing = this.getMissingCoreForEntries(entries);
+            const hasMRR = entries.some(e => e.isMRR);
+            const isCore = (this.state.config.coreCourses || []).some(core => {
+                const nc = this.normalizeCourse(core);
+                const np = this.normalizeCourse(person.course);
+                return np.includes(nc) || nc.includes(np);
+            });
+            if (isCore && missing.some(m => {
+                const nm = this.normalizeCourse(m);
+                const np = this.normalizeCourse(person.course);
+                return np.includes(nm) || nm.includes(np);
+            })) {
+                score -= hasMRR ? weights.coverageMRRBonus : weights.coverageNonMRRBonus;
+            }
+        }
+
+        const slotsForDay = this.getSlotsForDay(d);
+        const tIdx = slotsForDay.indexOf(t);
+        const hasAdjacent = assignments.some(a => {
+            const [ad, at] = a.split(' ');
+            if (ad !== d || at === t) return false;
+            const atIdx = slotsForDay.indexOf(at);
+            return Math.abs(tIdx - atIdx) === 1;
+        });
+        if (person.pref === 'Yes' && hasAdjacent && weights.b2bYesBonus > 0) score -= weights.b2bYesBonus;
+        else if (person.pref === 'No' && hasAdjacent && weights.b2bNoPenalty > 0) score += weights.b2bNoPenalty;
+
+        return score;
+    }
+
+    // Placement options for one instructor across every active slot, for the
+    // click-to-assign popup. Status is 'assigned', 'available', or 'unavailable'.
+    getPlacementOptions(instructorId) {
+        const person = this.findInstructor(instructorId);
+        if (!person) return null;
+        const slots = [];
+        (this.state.config.days || []).forEach(day => {
+            this.getSlotsForDay(day).forEach(time => {
+                const slotId = `${day} ${time}`;
+                const status = (person.assignments || []).includes(slotId) ? 'assigned'
+                    : (person.unavail || []).includes(slotId) ? 'unavailable' : 'available';
+                slots.push({ slotId, day, time, status });
+            });
+        });
+        return {
+            instructor: {
+                id: person.id,
+                name: person.name,
+                course: person.course,
+                isMRR: !!person.isMRR,
+                required: person.required || 0,
+                assigned: (person.assignments || []).length,
+                remaining: (person.required || 0) - (person.assignments || []).length
+            },
+            slots
+        };
+    }
+
+    // Add a new assignment (used by the placement popup and roster drags).
+    // Unavailable slots require an explicit override; duplicates are rejected.
+    assignStaffToSlot(instructorId, slotId, options = {}) {
+        const person = this.findInstructor(instructorId);
+        if (!person) return false;
+        const clean = String(slotId || '').trim();
+        const [d, t] = clean.split(' ');
+        if (!this.state.schedule[d] || !Array.isArray(this.state.schedule[d][t])) return false;
+        if ((person.assignments || []).includes(clean)) return false;
+        if ((person.unavail || []).includes(clean) && !options.allowUnavailable) return false;
+        this.saveHistory();
+        this.state.schedule[d][t].push(this.makeScheduleEntry(person));
+        if (!Array.isArray(person.assignments)) person.assignments = [];
+        person.assignments.push(clean);
+        this.syncInstructorCounts();
+        this.state.optimizationCount = 0;
+        this.state.activeAssignment = null;
+        this.render();
+        return true;
     }
 
     getFeasibilityReport() {
@@ -389,6 +504,7 @@ class ShiftHappensScheduler {
         // Clear derived schedule artifacts when config changes
         this.state.schedule = {};
         this.state.history = [];
+        this.state.redoStack = [];
         this.state.activeAssignment = null;
         this.state.optimizationCount = 0;
     }
@@ -560,44 +676,7 @@ class ShiftHappensScheduler {
         const schedule = this.state.schedule;
         const weights = this.getComputedWeights();
 
-        const getScore = (person, d, t) => {
-            let score = (schedule[d][t].length ** 2) * weights.balanceMultiplier;
-
-            if (weights.diversityBonus > 0 && !schedule[d][t].some(s => s.course === person.course)) {
-                score -= weights.diversityBonus;
-            }
-
-            if (!person.isMRR && (weights.coverageNonMRRBonus > 0 || weights.coverageMRRBonus > 0)) {
-                const missing = this.getMissingCoreForEntries(schedule[d][t] || []);
-                const hasMRR = (schedule[d][t] || []).some(s => s.isMRR);
-                const isCore = (this.state.config.coreCourses || []).some(core => {
-                    const nc = this.normalizeCourse(core);
-                    const np = this.normalizeCourse(person.course);
-                    return np.includes(nc) || nc.includes(np);
-                });
-                if (isCore && missing.some(m => {
-                    const nm = this.normalizeCourse(m);
-                    const np = this.normalizeCourse(person.course);
-                    return np.includes(nm) || nm.includes(np);
-                })) {
-                    score -= hasMRR ? weights.coverageMRRBonus : weights.coverageNonMRRBonus;
-                }
-            }
-
-            const slotsForDay = this.getSlotsForDay(d);
-            const tIdx = slotsForDay.indexOf(t);
-            const hasAdjacent = person.assignments.some(a => {
-                const [ad, at] = a.split(' ');
-                if (ad !== d) return false;
-                const atIdx = slotsForDay.indexOf(at);
-                return Math.abs(tIdx - atIdx) === 1;
-            });
-
-            if (person.pref === 'Yes' && hasAdjacent && weights.b2bYesBonus > 0) score -= weights.b2bYesBonus;
-            else if (person.pref === 'No' && hasAdjacent && weights.b2bNoPenalty > 0) score += weights.b2bNoPenalty;
-
-            return score;
-        };
+        const getScore = (person, d, t) => this.scorePlacement(person, d, t);
 
         let progress = true;
         while (progress) {
@@ -822,6 +901,7 @@ class ShiftHappensScheduler {
         });
 
         this.state.history = []; // Clear history on new generation
+        this.state.redoStack = [];
         this.state.importReport = null;
         this.state.instructors = finalInstructors;
         this.ensureInstructorIds();
@@ -833,20 +913,11 @@ class ShiftHappensScheduler {
     }
 
     levenshtein(a, b) {
-        const tmp = [];
-        let i, j;
-        for (i = 0; i <= a.length; i++) tmp[i] = [i];
-        for (j = 0; j <= b.length; j++) tmp[0][j] = j;
-        for (i = 1; i <= a.length; i++) {
-            for (j = 1; j <= b.length; j++) {
-                tmp[i][j] = Math.min(
-                    tmp[i - 1][j] + 1,
-                    tmp[i][j - 1] + 1,
-                    tmp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
-                );
-            }
+        const Import = (typeof window !== 'undefined') && window.ShiftHappensImport;
+        if (!Import || typeof Import.levenshtein !== 'function') {
+            throw new Error('department-import.js must be loaded before app.js');
         }
-        return tmp[a.length][b.length];
+        return Import.levenshtein(a, b);
     }
 
     findBestMatch(name, people) {
@@ -959,46 +1030,7 @@ class ShiftHappensScheduler {
                         const slotId = `${d} ${t}`;
                         if (person.unavail.includes(slotId) || person.assignments.includes(slotId)) return;
 
-                        let score = (schedule[d][t].length ** 2) * weights.balanceMultiplier;
-
-                        // Favor course variety in the room
-                        if (weights.diversityBonus > 0 && !schedule[d][t].some(s => s.course === person.course)) {
-                            score -= weights.diversityBonus;
-                        }
-
-                        // Coverage bonus for core courses (prefer filling missing core coverage)
-                        if (!person.isMRR && (weights.coverageNonMRRBonus > 0 || weights.coverageMRRBonus > 0)) {
-                            const missing = this.getMissingCoreForEntries(schedule[d][t] || []);
-                            const hasMRR = (schedule[d][t] || []).some(s => s.isMRR);
-                            const isCore = (this.state.config.coreCourses || []).some(core => {
-                                const nc = this.normalizeCourse(core);
-                                const np = this.normalizeCourse(person.course);
-                                return np.includes(nc) || nc.includes(np);
-                            });
-                            if (isCore && missing.some(m => {
-                                const nm = this.normalizeCourse(m);
-                                const np = this.normalizeCourse(person.course);
-                                return np.includes(nm) || nm.includes(np);
-                            })) {
-                                score -= hasMRR ? weights.coverageMRRBonus : weights.coverageNonMRRBonus;
-                            }
-                        }
-
-                        // Back-to-Back Preference logic
-                        const slotsForDay = this.getSlotsForDay(d);
-                        const tIdx = slotsForDay.indexOf(t);
-                        const hasAdjacent = person.assignments.some(a => {
-                            const [ad, at] = a.split(' ');
-                            if (ad !== d) return false;
-                            const atIdx = slotsForDay.indexOf(at);
-                            return Math.abs(tIdx - atIdx) === 1;
-                        });
-
-                        if (person.pref === 'Yes' && hasAdjacent && weights.b2bYesBonus > 0) {
-                            score -= weights.b2bYesBonus; // Priority to stick together
-                        } else if (person.pref === 'No' && hasAdjacent && weights.b2bNoPenalty > 0) {
-                            score += weights.b2bNoPenalty; // Penalty for back-to-back if they hate it
-                        }
+                        let score = this.scorePlacement(person, d, t);
 
                         possible.push({ score, d, t });
                     });
@@ -1016,14 +1048,14 @@ class ShiftHappensScheduler {
                     if (isFullView) {
                         this.state.activeAssignment = { d: best.d, t: best.t, name: person.name };
                         this.render();
-                        await new Promise(r => setTimeout(r, 60)); // "Eye candy" delay (slightly longer for focus)
+                        if (!this.prefersReducedMotion()) await new Promise(r => setTimeout(r, 60)); // "Eye candy" delay (slightly longer for focus)
                     }
                 }
             }
         }
 
         // Ensure last highlight is visible before optimization
-        if (document.body.classList.contains('full-view-mode')) {
+        if (document.body.classList.contains('full-view-mode') && !this.prefersReducedMotion()) {
             await new Promise(r => setTimeout(r, 400));
         }
 
@@ -1033,6 +1065,7 @@ class ShiftHappensScheduler {
         this.ensureCoverageWithMRR();
         this.fillUnderAssigned();
         await this.optimizeSchedule();
+        await this.relocateImprovements();
 
         console.log("Detected Core Courses:", this.state.config.coreCourses);
         this.saveHistory(); // Save initial stable state
@@ -1041,43 +1074,59 @@ class ShiftHappensScheduler {
         this.render();
     }
 
-    saveHistory() {
-        const snapshot = {
+    snapshotState() {
+        return {
             schedule: JSON.parse(JSON.stringify(this.state.schedule)),
             instructors: this.state.instructors.map(i => ({
                 id: i.id,
                 name: i.name,
-                assigned: i.assigned,
-                assignments: [...i.assignments]
+                assigned: (i.assignments || []).length,
+                assignments: [...(i.assignments || [])]
             }))
         };
-        this.state.history.push(snapshot);
+    }
+
+    restoreSnapshot(snapshot) {
+        this.state.schedule = JSON.parse(JSON.stringify(snapshot.schedule));
+        (snapshot.instructors || []).forEach(saved => {
+            const inst = this.findInstructor(saved.id || saved.name);
+            if (inst) {
+                inst.assignments = [...(saved.assignments || [])];
+                inst.assigned = inst.assignments.length;
+            }
+        });
+        this.state.optimizationCount = 0;
+        this.state.activeAssignment = null;
+        this.render();
+    }
+
+    saveHistory() {
+        this.state.history.push(this.snapshotState());
         if (this.state.history.length > 50) this.state.history.shift();
+        // A new action invalidates anything that was undone.
+        this.state.redoStack = [];
     }
 
     undo() {
         if (this.state.history.length <= 1) {
-            console.log("No more history to undo");
             return;
         }
 
+        // Remember the state being left so redo() can return to it.
+        if (!Array.isArray(this.state.redoStack)) this.state.redoStack = [];
+        this.state.redoStack.push(this.snapshotState());
+
         this.state.history.pop(); // Remove current
         const prev = this.state.history[this.state.history.length - 1]; // Get previous
+        this.restoreSnapshot(prev);
+    }
 
-        this.state.schedule = JSON.parse(JSON.stringify(prev.schedule));
-
-        // Restore each instructor's assignment list
-        prev.instructors.forEach(saved => {
-            const inst = this.findInstructor(saved.id || saved.name);
-            if (inst) {
-                inst.assigned = saved.assigned;
-                inst.assignments = [...saved.assignments];
-            }
-        });
-
-        this.state.optimizationCount = 0;
-        this.state.activeAssignment = null;
-        this.render();
+    redo() {
+        if (!Array.isArray(this.state.redoStack) || !this.state.redoStack.length) return;
+        const future = this.state.redoStack.pop();
+        this.state.history.push(this.snapshotState());
+        if (this.state.history.length > 50) this.state.history.shift();
+        this.restoreSnapshot(future);
     }
 
     moveStaff(instructorId, oldSlotId, newSlotId) {
@@ -1251,26 +1300,63 @@ class ShiftHappensScheduler {
     // --- New Entry Point Logic ---
 
     async processSingleFile(data) {
-        this.state.instructors = data.map(row => {
+        const issues = [];
+        const instructors = [];
+        (data || []).forEach((row, idx) => {
+            const rowLabel = `Row ${idx + 2}`;
+            if (!row || typeof row !== 'object') {
+                issues.push(`${rowLabel}: not a data row — skipped.`);
+                return;
+            }
+            if (Object.values(row).every(v => String(v == null ? '' : v).trim() === '')) return;
+
             const name = row.Instructor || row.Name || row.name || "";
-            const course = row.Course || row.course || "";
-            const sectionsNum = Number(row.Sections || row.sections || 0);
+            if (!String(name).trim()) {
+                issues.push(`${rowLabel}: missing instructor name — skipped.`);
+                return;
+            }
+
+            const sectionsRaw = row.Sections !== undefined ? row.Sections : row.sections;
+            const sectionsNum = Number(sectionsRaw);
+            const sectionsOk = sectionsRaw !== undefined && sectionsRaw !== '' && Number.isFinite(sectionsNum);
+            if (sectionsRaw !== undefined && sectionsRaw !== '' && !sectionsOk) {
+                issues.push(`${name}: invalid Sections value "${sectionsRaw}" — treated as 0.`);
+            }
+
             const unavailRaw = row['Total Unavailability'] || row.unavailability || "";
-            return {
+            const tokens = unavailRaw ? String(unavailRaw).split(',').map(x => x.trim()).filter(Boolean) : [];
+            const slotPattern = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{2}:\d{2}$/;
+            const unavail = tokens.filter(x => slotPattern.test(x));
+            const invalidTokens = tokens.filter(x => !slotPattern.test(x));
+            if (invalidTokens.length) {
+                issues.push(`${name}: unrecognized unavailability entries (${invalidTokens.join(', ')}) — ignored.`);
+            }
+
+            instructors.push({
                 name: name,
-                course: course,
-                sections: Number.isFinite(sectionsNum) ? sectionsNum : 0,
-                unavail: unavailRaw ? String(unavailRaw).split(',').map(s => s.trim()).filter(s => s) : [],
-                isMRR: String(course || '').trim().toUpperCase().startsWith('MRR'),
-                required: Number.isFinite(sectionsNum) ? sectionsNum : 0,
+                course: row.Course || row.course || "",
+                sections: sectionsOk ? sectionsNum : 0,
+                unavail,
+                isMRR: String(row.Course || row.course || '').trim().toUpperCase().startsWith('MRR'),
+                required: sectionsOk ? sectionsNum : 0,
                 pref: this.normalizePref(row['Back-to-Back Preference'] || row.pref || ""),
                 assignments: []
-            };
+            });
         });
 
+        this.state.instructors = instructors;
         this.state.history = [];
-        this.state.importReport = null;
+        this.state.redoStack = [];
+        this.state.lastImportIssues = issues;
+        this.state.importReport = issues.length ? {
+            surveyResponses: 0, surveyPeople: 0, sectionsRead: 0,
+            included: [], mrrOnly: [], skippedNotInSurvey: [], skippedLTL: [],
+            skippedUndergrad: [], teachingNoSurvey: [], fuzzyMatches: [],
+            ambiguousMatches: [], sectionsWithoutInstructor: [], mrrNotInSurvey: [],
+            unreadableAvailability: [], duplicateResponses: [], singleFileIssues: issues
+        } : null;
         this.ensureInstructorIds();
+        this.syncInstructorCounts();
         this.computeCoreCourses();
         if (this.onPreview) this.onPreview(this.state);
     }
@@ -1286,7 +1372,9 @@ class ShiftHappensScheduler {
         }));
         this.state.importReport = report || null;
         this.state.history = [];
+        this.state.redoStack = [];
         this.ensureInstructorIds();
+        this.syncInstructorCounts();
         this.computeCoreCourses();
         if (this.onPreview) this.onPreview(this.state);
     }
@@ -1295,6 +1383,7 @@ class ShiftHappensScheduler {
         this.state.importReport = null;
         this.state.instructors = [];
         this.state.history = [];
+        this.state.redoStack = [];
         this.computeCoreCourses();
         if (this.onPreview) this.onPreview(this.state);
     }
@@ -1313,15 +1402,82 @@ class ShiftHappensScheduler {
         return [headers, ...rows].map(row => row.map(quote).join(',')).join('\n');
     }
 
-    exportSessionJSON() {
+    exportSessionJSON(options = {}) {
+        const instructors = JSON.parse(JSON.stringify(this.state.instructors || []));
+        if (options.redactPrivate) {
+            instructors.forEach(inst => {
+                delete inst.email;
+                delete inst.notes;
+                delete inst.puid;
+                delete inst.phone;
+            });
+        }
         const payload = {
             version: "1.0",
             timestamp: new Date().toISOString(),
+            autosave: !!options.autosave,
             config: JSON.parse(JSON.stringify(this.state.config)),
-            instructors: JSON.parse(JSON.stringify(this.state.instructors)),
+            instructors,
             schedule: JSON.parse(JSON.stringify(this.state.schedule))
         };
         return JSON.stringify(payload, null, 2);
+    }
+
+    // Structural validation for session files, run before any state is touched so a
+    // malformed or hand-edited file cannot leave the scheduler half-restored.
+    validateSessionData(data) {
+        const errors = [];
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            return ['Session file must contain a JSON object.'];
+        }
+        if (data.version !== undefined && data.version !== '1.0') {
+            errors.push(`Unsupported session version "${data.version}" (expected 1.0).`);
+        }
+        if (data.config !== undefined && (typeof data.config !== 'object' || data.config === null || Array.isArray(data.config))) {
+            errors.push('Session config must be an object.');
+        }
+        if (data.instructors !== undefined && !Array.isArray(data.instructors)) {
+            errors.push('Session instructors must be a list.');
+        }
+        (Array.isArray(data.instructors) ? data.instructors : []).forEach((inst, idx) => {
+            const label = inst && typeof inst.name === 'string' && inst.name.trim() ? inst.name : `Instructor ${idx + 1}`;
+            if (!inst || typeof inst !== 'object' || Array.isArray(inst)) {
+                errors.push(`Instructor ${idx + 1} is not an object.`);
+                return;
+            }
+            if (typeof inst.name !== 'string' || !inst.name.trim()) {
+                errors.push(`Instructor ${idx + 1} is missing a name.`);
+            }
+            if (inst.required !== undefined && (!Number.isFinite(Number(inst.required)) || Number(inst.required) < 0)) {
+                errors.push(`${label} has an invalid required-hours value.`);
+            }
+            ['unavail', 'assignments'].forEach(field => {
+                if (inst[field] !== undefined
+                    && (!Array.isArray(inst[field]) || inst[field].some(v => typeof v !== 'string'))) {
+                    errors.push(`${label} has an invalid ${field} list.`);
+                }
+            });
+        });
+        if (data.schedule !== undefined) {
+            if (typeof data.schedule !== 'object' || data.schedule === null || Array.isArray(data.schedule)) {
+                errors.push('Session schedule must be an object keyed by day.');
+            } else {
+                Object.entries(data.schedule).forEach(([day, times]) => {
+                    if (typeof times !== 'object' || times === null || Array.isArray(times)) {
+                        errors.push(`Schedule day "${day}" must be an object keyed by time.`);
+                        return;
+                    }
+                    Object.entries(times).forEach(([time, entries]) => {
+                        if (!Array.isArray(entries)) {
+                            errors.push(`Schedule ${day} ${time} must be a list of assignments.`);
+                        } else if (entries.some(e => !e || typeof e !== 'object' || typeof e.name !== 'string')) {
+                            errors.push(`Schedule ${day} ${time} contains an assignment without a name.`);
+                        }
+                    });
+                });
+            }
+        }
+        return errors;
     }
 
     importSessionJSON(jsonData) {
@@ -1331,14 +1487,18 @@ class ShiftHappensScheduler {
                 data = JSON.parse(jsonData);
             } catch (err) {
                 console.error("Invalid JSON session data", err);
-                alert("Failed to parse session JSON file.");
+                this.lastImportError = 'Failed to parse the session file as JSON.';
                 return false;
             }
         }
-        if (!data || typeof data !== 'object') {
-            alert("Invalid session data format.");
+
+        const errors = this.validateSessionData(data);
+        if (errors.length) {
+            this.lastImportError = errors.slice(0, 5).join(' ')
+                + (errors.length > 5 ? ` (+${errors.length - 5} more problems)` : '');
             return false;
         }
+        this.lastImportError = null;
 
         if (data.config) {
             const savedConfig = JSON.parse(JSON.stringify(data.config));
@@ -1369,7 +1529,16 @@ class ShiftHappensScheduler {
         }
 
         if (Array.isArray(data.instructors)) {
-            this.state.instructors = JSON.parse(JSON.stringify(data.instructors));
+            this.state.instructors = data.instructors.map(inst => ({
+                ...inst,
+                unavail: Array.isArray(inst.unavail) ? [...inst.unavail] : [],
+                assignments: Array.isArray(inst.assignments) ? [...inst.assignments] : [],
+                required: Number.isFinite(Number(inst.required)) ? Number(inst.required) : 0,
+                pref: this.normalizePref(inst.pref),
+                isMRR: typeof inst.isMRR === 'boolean'
+                    ? inst.isMRR
+                    : String(inst.course || '').trim().toUpperCase().startsWith('MRR')
+            }));
         } else {
             this.state.instructors = [];
         }
@@ -1383,8 +1552,10 @@ class ShiftHappensScheduler {
         }
 
         this.hydrateLegacyScheduleEntries();
+        this.syncInstructorCounts();
         this.state.importReport = null;
         this.state.history = [];
+        this.state.redoStack = [];
         this.computeCoreCourses();
         this.saveHistory();
 
@@ -1465,7 +1636,7 @@ class ShiftHappensScheduler {
                                     this.state.activeAssignment = { d: dB, t: tB, name: instA.name };
                                     this.state.optimizationCount = totalSwaps;
                                     this.render();
-                                    await new Promise(r => setTimeout(r, 40));
+                                    if (!this.prefersReducedMotion()) await new Promise(r => setTimeout(r, 40));
                                 }
                             } else {
                                 // Revert
@@ -1482,28 +1653,78 @@ class ShiftHappensScheduler {
         this.render();
     }
 
-    getAssignmentQuality(person, d, t) {
-        const schedule = this.state.schedule;
-        const weights = this.getComputedWeights();
-        let score = (schedule[d][t].length ** 2) * weights.balanceMultiplier;
+    // Local search: try moving a single existing assignment to a better slot
+    // (where a pairwise swap is not needed). Moves that would leave a slot with
+    // missing required courses and no MRR cover are rejected. Bounded to two
+    // passes; each accepted move strictly improves the shared placement score.
+    async relocateImprovements() {
+        const isFullView = typeof document !== 'undefined' && document.body
+            && document.body.classList && document.body.classList.contains('full-view-mode');
+        const reduced = this.prefersReducedMotion();
+        let improved = true;
+        let passes = 0;
+        let totalMoves = 0;
 
-        if (weights.diversityBonus > 0 && !schedule[d][t].some(s => !this.entryMatchesInstructor(s, person) && s.course === person.course)) {
-            score -= weights.diversityBonus;
+        while (improved && passes < 2) {
+            improved = false;
+            passes++;
+
+            for (const person of this.state.instructors) {
+                for (const slotId of [...(person.assignments || [])]) {
+                    const [d, t] = slotId.split(' ');
+                    if (!this.state.schedule[d] || !this.state.schedule[d][t]) continue;
+                    const currentEntries = this.state.schedule[d][t];
+                    const currentScore = this.getAssignmentQuality(person, d, t);
+
+                    const originEntries = currentEntries.filter(e => !this.entryMatchesInstructor(e, person));
+                    const originMissing = this.getMissingCoreForEntries(originEntries);
+                    const originBlocked = originMissing.length > 0 && !originEntries.some(e => e.isMRR);
+
+                    let best = null;
+                    for (const nd of this.state.config.days) {
+                        for (const nt of this.getSlotsForDay(nd)) {
+                            const target = `${nd} ${nt}`;
+                            if (target === slotId) continue;
+                            if ((person.unavail || []).includes(target)) continue;
+                            if ((person.assignments || []).includes(target)) continue;
+                            const candScore = this.getAssignmentQuality(person, nd, nt);
+                            if (candScore < currentScore && (!best || candScore < best.score)) {
+                                best = { d: nd, t: nt, score: candScore };
+                            }
+                        }
+                    }
+                    if (!best || originBlocked) continue;
+
+                    this.unassignFromSlot(person, slotId);
+                    this.state.schedule[best.d][best.t].push(this.makeScheduleEntry(person));
+                    person.assignments.push(`${best.d} ${best.t}`);
+                    this.syncInstructorCounts();
+                    improved = true;
+                    totalMoves++;
+
+                    if (isFullView) {
+                        this.state.activeAssignment = { d: best.d, t: best.t, name: person.name };
+                        this.render();
+                        if (!reduced) await new Promise(r => setTimeout(r, 40));
+                    }
+                }
+            }
         }
 
-        const slotsForDay = this.getSlotsForDay(d);
-        const tIdx = slotsForDay.indexOf(t);
-        const hasAdjacent = person.assignments.some(a => {
-            const [ad, at] = a.split(' ');
-            if (ad !== d || at === t) return false;
-            const atIdx = slotsForDay.indexOf(at);
-            return Math.abs(tIdx - atIdx) === 1;
+        this.state.optimizationCount = (this.state.optimizationCount || 0) + totalMoves;
+        this.state.activeAssignment = null;
+    }
+
+    getAssignmentQuality(person, d, t) {
+        const entries = (this.state.schedule[d] && this.state.schedule[d][t]) || [];
+        return this.scorePlacement(person, d, t, {
+            entries,
+            diversityEntries: entries.filter(e => !this.entryMatchesInstructor(e, person)),
+            // Swap/relocation evaluation guards core coverage explicitly
+            // (see optimizeSchedule/relocateImprovements), so the expensive
+            // coverage term is only scored during greedy assignment.
+            includeCoverage: false
         });
-
-        if (person.pref === 'Yes' && hasAdjacent && weights.b2bYesBonus > 0) score -= weights.b2bYesBonus;
-        else if (person.pref === 'No' && hasAdjacent && weights.b2bNoPenalty > 0) score += weights.b2bNoPenalty;
-
-        return score;
     }
 
     render() {

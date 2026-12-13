@@ -617,7 +617,7 @@
 
     const api = {
         DEFAULT_RULES, isQualtricsExport, isOfferingsExport, parseQualtrics, parseOfferings,
-        parseMrrList, parseMeeting, parseDayList, blockedSlots, splitName, findPerson, mergePeople, buildRoster
+        parseMrrList, parseMeeting, parseDayList, blockedSlots, splitName, findPerson, mergePeople, buildRoster, levenshtein
     };
     global.ShiftHappensImport = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;

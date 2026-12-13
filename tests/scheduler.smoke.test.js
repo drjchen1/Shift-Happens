@@ -9,12 +9,14 @@ function createScheduler() {
   const constraintPath = path.join(__dirname, '..', 'scheduler-constraints.js');
   const source = fs.readFileSync(appJsPath, 'utf8');
   const constraintSource = fs.readFileSync(constraintPath, 'utf8');
+  const importSource = fs.readFileSync(path.join(__dirname, '..', 'department-import.js'), 'utf8');
 
   const context = {
     console,
     setTimeout,
     clearTimeout,
     window: {},
+    alert: () => {},
     document: {
       body: {
         classList: {
@@ -26,6 +28,7 @@ function createScheduler() {
 
   vm.createContext(context);
   vm.runInContext(constraintSource, context, { filename: constraintPath });
+  vm.runInContext(importSource, context, { filename: 'department-import.js' });
   vm.runInContext(source, context, { filename: appJsPath });
   return context.window.scheduler;
 }
@@ -534,24 +537,27 @@ test('Missing core courses and MRR coverage lists are sorted in natural numerica
   assert.deepEqual([...missing], ['MA 15300', 'MA 15800', 'MA 16010', 'MA 16200', 'MA 26100']);
 });
 
-test('style.css and index.html contain letter-sized landscape print stylesheet without name truncation', () => {
+test('index.html contains single-source letter-landscape print stylesheet used by the exporter', () => {
   const styleCssPath = path.join(__dirname, '..', 'style.css');
   const indexHtmlPath = path.join(__dirname, '..', 'index.html');
+  const uiJsPath = path.join(__dirname, '..', 'ui.js');
   const styleSource = fs.readFileSync(styleCssPath, 'utf8');
   const indexSource = fs.readFileSync(indexHtmlPath, 'utf8');
+  const uiSource = fs.readFileSync(uiJsPath, 'utf8');
 
-  // Verify @page configuration for letter landscape
-  assert.match(styleSource, /size:\s*letter\s+landscape;/i, 'style.css missing letter landscape page size');
-  assert.match(styleSource, /@media\s+print/i, 'style.css missing @media print');
-  assert.match(styleSource, /\.staff-name\s*\{[^}]*white-space:\s*normal/i, 'style.css should prevent staff name clipping in print mode');
+  // The print CSS lives exactly once, in index.html, and style.css must not
+  // reintroduce a second copy that can drift.
+  assert.match(indexSource, /id="print-css-source"/, 'index.html missing single-source print CSS block');
+  assert.equal((indexSource.match(/@media\s+print/gi) || []).length, 1, 'exactly one @media print block expected');
+  assert.match(indexSource, /@page\s*\{[^}]*size:\s*letter\s+landscape;/is, 'missing letter landscape @page');
+  assert.match(indexSource, /\.staff-name\s*\{[^}]*white-space:\s*normal/is, 'print styles should prevent staff name clipping');
+  assert.doesNotMatch(styleSource, /@media\s+print/, 'style.css must not duplicate the print stylesheet');
 
-  // Verify index.html contains print button, print header, and print function
-  assert.match(indexSource, /printSchedule\(\)/, 'index.html missing printSchedule handler call');
+  // The HTML exporter reuses that block and strips editor-only controls.
+  assert.match(uiSource, /print-css-source/, 'exportHTML should embed the single-source print CSS');
+  assert.match(uiSource, /function\s+printSchedule\s*\(/, 'missing printSchedule function definition');
+  assert.match(uiSource, /querySelectorAll\('\.unassign-button'\).*button\.remove/s, 'export should remove calendar edit controls');
   assert.match(indexSource, /class="[^"]*print-header[^"]*"/, 'index.html missing print-header element');
-  assert.match(indexSource, /function\s+printSchedule\s*\(/, 'index.html missing printSchedule function definition');
-  assert.match(indexSource, /letter\s+landscape/, 'index.html exportHTML missing letter landscape page size');
-  assert.match(indexSource, /querySelectorAll\('\.unassign-button'\).*button\.remove/s, 'export should remove calendar edit controls');
-  assert.match(indexSource, /\.unassign-button \{ display: none !important; \}/, 'export stylesheet should defensively hide calendar edit controls');
 });
 
 test('setOptimizationPreset applies correct levels for each built-in preset', () => {
@@ -651,12 +657,201 @@ test('exportSessionJSON and importSessionJSON preserve custom optimization weigh
 
 test('index.html contains optimization priority UI elements and JS functions', () => {
   const indexHtmlPath = path.join(__dirname, '..', 'index.html');
+  const uiJsPath = path.join(__dirname, '..', 'ui.js');
   const source = fs.readFileSync(indexHtmlPath, 'utf8');
+  const uiSource = fs.readFileSync(uiJsPath, 'utf8');
 
   assert.match(source, /id="optimization-priorities"/, 'missing optimization-priorities card');
-  assert.match(source, /applyOptimizationPreset\(/, 'missing applyOptimizationPreset function');
-  assert.match(source, /setOptWeight\(/, 'missing setOptWeight function');
-  assert.match(source, /refreshOptimizationUI\(/, 'missing refreshOptimizationUI function');
+  assert.match(uiSource, /applyOptimizationPreset\(/, 'missing applyOptimizationPreset function');
+  assert.match(uiSource, /setOptWeight\(/, 'missing setOptWeight function');
+  assert.match(uiSource, /refreshOptimizationUI\(/, 'missing refreshOptimizationUI function');
   assert.match(source, /id="opt-preset-balanced"/, 'missing Balanced preset button');
   assert.match(source, /id="preview-priorities-summary"/, 'missing preview stage priorities summary');
+});
+
+
+test('undo then redo restores a removed assignment, and a new action clears redo', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30'] });
+  scheduler.state.instructors = [{
+    id: 'inst-r', name: 'Redo, Riley', course: 'MA 16100', sections: 1,
+    unavail: [], isMRR: false, required: 1, pref: 'No preference',
+    assignments: ['Mon 09:30'], assigned: 1
+  }];
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [{ instructorId: 'inst-r', name: 'Redo, Riley', course: 'MA 16100', isMRR: false }],
+      '10:30': []
+    }
+  };
+  scheduler.saveHistory();
+
+  assert.equal(scheduler.removeStaffFromSlot('inst-r', 'Mon 09:30'), true);
+  assert.deepEqual([...scheduler.state.instructors[0].assignments], []);
+
+  scheduler.undo();
+  assert.deepEqual([...scheduler.state.instructors[0].assignments], ['Mon 09:30']);
+
+  scheduler.redo();
+  assert.deepEqual([...scheduler.state.instructors[0].assignments], []);
+
+  // A fresh action after undo empties the redo stack.
+  scheduler.undo();
+  assert.equal(scheduler.assignStaffToSlot('inst-r', 'Mon 10:30'), true);
+  assert.equal(scheduler.state.redoStack.length, 0);
+  scheduler.redo(); // no-op
+  assert.deepEqual([...scheduler.state.instructors[0].assignments].sort(), ['Mon 09:30', 'Mon 10:30']);
+});
+
+test('getPlacementOptions reports assigned/available/unavailable; assignStaffToSlot enforces override rules', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon', 'Tue'], [], {
+    Mon: ['09:30', '10:30'],
+    Tue: ['09:30']
+  });
+  scheduler.state.instructors = [{
+    id: 'inst-a', name: 'Place, Pat', course: 'MA 16100', sections: 2,
+    unavail: ['Mon 10:30'], isMRR: false, required: 2, pref: 'No preference',
+    assignments: ['Mon 09:30'], assigned: 1
+  }];
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [{ instructorId: 'inst-a', name: 'Place, Pat', course: 'MA 16100', isMRR: false }],
+      '10:30': []
+    },
+    Tue: { '09:30': [] }
+  };
+
+  const options = scheduler.getPlacementOptions('inst-a');
+  assert.equal(options.instructor.remaining, 1);
+  const statusBySlot = Object.fromEntries(options.slots.map(s => [s.slotId, s.status]));
+  assert.deepEqual(statusBySlot, {
+    'Mon 09:30': 'assigned',
+    'Mon 10:30': 'unavailable',
+    'Tue 09:30': 'available'
+  });
+  assert.equal(scheduler.getPlacementOptions('no-such-person'), null);
+
+  // Unavailable without an explicit override is rejected and changes nothing.
+  assert.equal(scheduler.assignStaffToSlot('inst-a', 'Mon 10:30'), false);
+  assert.deepEqual([...scheduler.state.instructors[0].assignments], ['Mon 09:30']);
+
+  // With override it assigns and keeps both stores + the cached count in sync.
+  assert.equal(scheduler.assignStaffToSlot('inst-a', 'Mon 10:30', { allowUnavailable: true }), true);
+  assert.deepEqual([...scheduler.state.instructors[0].assignments].sort(), ['Mon 09:30', 'Mon 10:30']);
+  assert.equal(scheduler.state.instructors[0].assigned, 2);
+  assert.equal(scheduler.state.schedule.Mon['10:30'][0].instructorId, 'inst-a');
+
+  // Duplicates and unknown slots are rejected.
+  assert.equal(scheduler.assignStaffToSlot('inst-a', 'Mon 10:30', { allowUnavailable: true }), false);
+  assert.equal(scheduler.assignStaffToSlot('inst-a', 'Wed 09:30'), false);
+});
+
+test('feasibility report flags slots a required course cannot cover', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30'] });
+  scheduler.state.instructors = [{
+    id: 'inst-a', name: 'Only, Teacher', course: 'MA 16100', sections: 1,
+    unavail: ['Mon 09:30'], isMRR: false, required: 1, pref: 'No preference',
+    assignments: [], assigned: 0
+  }];
+  scheduler.setRequiredCourses(['MA 16100']);
+
+  const report = scheduler.getFeasibilityReport();
+  assert.equal(report.feasible, false);
+  const uncoverable = report.issues.find(issue => issue.type === 'uncoverable-slots');
+  assert.ok(uncoverable, 'expected an uncoverable-slots issue');
+  assert.equal(uncoverable.course, 'MA 16100');
+  assert.deepEqual([...uncoverable.slots], ['Mon 09:30']);
+});
+
+test('importSessionJSON rejects malformed sessions without touching current state', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30'] });
+  scheduler.state.instructors = [{
+    id: 'inst-a', name: 'Keep, Me', course: 'MA 16100', sections: 1,
+    unavail: [], isMRR: false, required: 1, pref: 'Yes', assignments: [], assigned: 0
+  }];
+  const before = JSON.stringify(scheduler.state.instructors);
+
+  assert.equal(scheduler.importSessionJSON('not json at all'), false);
+  assert.equal(scheduler.importSessionJSON({
+    version: '9.9',
+    instructors: [{ course: 'MA 16100' }],
+    schedule: { Mon: { '09:30': 'nope' } }
+  }), false);
+  assert.match(scheduler.lastImportError, /Unsupported session version/);
+  assert.equal(JSON.stringify(scheduler.state.instructors), before);
+});
+
+test('exportSessionJSON can redact private fields for autosave', () => {
+  const scheduler = createScheduler();
+  scheduler.state.instructors = [{
+    id: 'inst-a', name: 'Private, Pat', course: 'MRR', sections: 2,
+    unavail: [], isMRR: true, required: 2, pref: 'Yes', assignments: [],
+    email: 'pat@example.edu', notes: 'survey note', puid: '001234567'
+  }];
+
+  const redacted = JSON.parse(scheduler.exportSessionJSON({ redactPrivate: true, autosave: true }));
+  assert.equal(redacted.autosave, true);
+  assert.equal(redacted.instructors[0].email, undefined);
+  assert.equal(redacted.instructors[0].notes, undefined);
+  assert.equal(redacted.instructors[0].puid, undefined);
+  assert.equal(redacted.instructors[0].name, 'Private, Pat');
+
+  const full = JSON.parse(scheduler.exportSessionJSON());
+  assert.equal(full.instructors[0].email, 'pat@example.edu');
+  assert.equal(full.autosave, false);
+});
+
+test('processSingleFile reports skipped rows and invalid tokens instead of failing silently', async () => {
+  const scheduler = createScheduler();
+  await scheduler.processSingleFile([
+    {
+      Instructor: 'Good, Gail', Course: 'MA 16100', Sections: '1',
+      'Back-to-Back Preference': 'Yes', 'Total Unavailability': 'Mon 09:30'
+    },
+    { Course: 'MA 16100', Sections: '1' },
+    {
+      Instructor: 'Bad, Tokens', Course: 'MRR', Sections: 'x',
+      'Total Unavailability': 'Mon 09:30, Someday'
+    }
+  ]);
+
+  assert.deepEqual([...scheduler.state.instructors.map(i => i.name)], ['Good, Gail', 'Bad, Tokens']);
+  const issues = scheduler.state.importReport.singleFileIssues;
+  assert.ok(issues.some(message => message.includes('missing instructor name')));
+  assert.ok(issues.some(message => message.includes('Someday')));
+  assert.ok(issues.some(message => message.includes('invalid Sections')));
+  const bad = scheduler.state.instructors.find(i => i.name === 'Bad, Tokens');
+  assert.equal(bad.required, 0);
+  assert.deepEqual([...bad.unavail], ['Mon 09:30']);
+});
+
+test('relocateImprovements moves an assignment next to a back-to-back partner', async () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30', '11:30'] });
+  scheduler.setRequiredCourses([]);
+  scheduler.state.instructors = [{
+    id: 'inst-a', name: 'Pair, Pat', course: 'MA 16100', sections: 2,
+    unavail: [], isMRR: false, required: 2, pref: 'Yes',
+    assignments: ['Mon 09:30', 'Mon 11:30'], assigned: 2
+  }];
+  const entry = { instructorId: 'inst-a', name: 'Pair, Pat', course: 'MA 16100', isMRR: false };
+  scheduler.state.schedule = {
+    Mon: { '09:30': [{ ...entry }], '10:30': [], '11:30': [{ ...entry }] }
+  };
+
+  await scheduler.relocateImprovements();
+
+  // One endpoint moves into the middle slot, leaving a back-to-back pair.
+  const slots = ['09:30', '10:30', '11:30'];
+  const assigned = [...scheduler.state.instructors[0].assignments].sort();
+  assert.equal(assigned.length, 2);
+  assert.ok(assigned.includes('Mon 10:30'), `expected the middle slot to be assigned, got ${assigned}`);
+  const [first, second] = assigned.map(s => slots.indexOf(s.split(' ')[1]));
+  assert.equal(Math.abs(second - first), 1, 'assignments should now be back-to-back');
+  assert.equal(scheduler.state.schedule.Mon['10:30'].length, 1);
+  assert.equal(
+    scheduler.state.schedule.Mon['09:30'].length + scheduler.state.schedule.Mon['11:30'].length, 1);
 });
