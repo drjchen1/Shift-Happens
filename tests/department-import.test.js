@@ -367,3 +367,22 @@ test('mergePeople does not collapse different people who share a name', () => {
   assert.ok(lees.some(p => [...p.unavail].includes('Mon 09:30')));
   assert.ok(lees.some(p => [...p.unavail].includes('Tue 10:30')));
 });
+
+test('parseMrrList accepts CSV rows: headerless Last,First,Hours and headered variants', () => {
+  assert.deepEqual(
+    Import.parseMrrList([['Doe', 'Jane', '10'], ['Smith', 'John']], 10),
+    [
+      { first: 'Jane', last: 'Doe', hours: 10 },
+      { first: 'John', last: 'Smith', hours: 10 }
+    ]);
+  assert.deepEqual(
+    Import.parseMrrList([['Last', 'First', 'Hours'], ['Brown', 'Bob', '5']], 10),
+    [{ first: 'Bob', last: 'Brown', hours: 5 }]);
+  assert.deepEqual(
+    Import.parseMrrList([['name_last', 'name_first', 'Number of hours working in MRR'], ['Taylor', 'Tess', '7']], 10),
+    [{ first: 'Tess', last: 'Taylor', hours: 7 }]);
+  // A text line saved as CSV without quoting splits into two cells.
+  assert.deepEqual(
+    Import.parseMrrList([['Doe', 'Jane 10']], 10),
+    [{ first: 'Jane', last: 'Doe', hours: 10 }]);
+});

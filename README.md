@@ -56,7 +56,7 @@ Built with modern **HTML5**, **CSS3**, and vanilla JavaScript (ES6+), Shift Happ
   
   In the fall, drop both. Repeat submissions (same PUID, e-mail, or name) collapse to the latest; recipient names, embedded-data names, and signatures are kept as matching aliases.
 - **UniTime offerings export** for the whole department. Co-taught cells split; every hourly slot a class overlaps is blocked, including non-MRR courses.
-- **Special MRR-only TAs**: paste names (one per line, optional hours), drop a plain-text **`.txt`** list (one name per line, optional trailing hours), or drop the list CSV (`name_last`, `name_first`, hours).
+- **Special MRR-only TAs**: paste names (one per line, optional hours), drop a plain-text **`.txt`** list (one name per line, optional trailing hours), or drop the list CSV — headered (`name_last`, `name_first`, hours) or headerless `Last,First,Hours` rows, same information as the text list.
 
 Department rules default to the Purdue Mathematics MRR memo (in `DEFAULT_RULES` in `department-import.js`) and can be adjusted **in the UI** under *Advanced: department hour rules* on the upload screen — hours per section by course, rounding, MRR-only hours, TA section-size/coordinator heuristics, LTL exclusion. Faculty are recognised because they never take the TA survey; MA 15300 undergraduates/lecturers are skipped quietly, while graduate TAs teaching 15300 are matched and credited. Teaching TAs missing from every survey are still scheduled (teaching times blocked) and flagged in the import summary.
 

@@ -284,6 +284,26 @@ try {
   const autosaveCleared = await page.evaluate(() => localStorage.getItem('shiftHappensDraft.v1') === null);
   assert(autosaveCleared, 'empty roster clears the autosaved draft');
 
+  // MRR-only lists as CSV: headerless, generic-headered, and Dom-style headered.
+  const csvVariants = await page.evaluate(async () => {
+    const mk = (content, name) => new File([content], name, { type: 'text/csv' });
+    return {
+      headerless: await readMrrFile(mk('Doe,Jane,10\nSmith,John\n', 'mrr_only.csv')),
+      headered: await readMrrFile(mk('Last,First,Hours\nBrown,Bob,5\n', 'staff.csv')),
+      domHeader: await readMrrFile(mk('name_last,name_first,Number of hours working in MRR\nTaylor,Tess,7\n', 'mrr.csv')),
+    };
+  });
+  assert(csvVariants.headerless.length === 2
+    && csvVariants.headerless[0].name_last === 'Doe' && Number(csvVariants.headerless[0].hours) === 10
+    && csvVariants.headerless[1].name_last === 'Smith' && Number(csvVariants.headerless[1].hours) === 10,
+    `headerless CSV MRR list parses (${JSON.stringify(csvVariants.headerless)})`);
+  assert(csvVariants.headered.length === 1 && csvVariants.headered[0].name_last === 'Brown'
+    && Number(csvVariants.headered[0].hours) === 5,
+    `headered CSV MRR list parses (${JSON.stringify(csvVariants.headered)})`);
+  assert(csvVariants.domHeader.length === 1 && csvVariants.domHeader[0].name_last === 'Taylor'
+    && Number(csvVariants.domHeader[0].hours) === 7,
+    `Dom-style headered CSV MRR list parses (${JSON.stringify(csvVariants.domHeader)})`);
+
   assert(pageErrors.length === 0, `no page errors (got: ${pageErrors.join(' | ') || 'none'})`);
   console.log('\nE2E PASS');
 } catch (err) {

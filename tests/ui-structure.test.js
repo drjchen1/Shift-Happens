@@ -146,7 +146,7 @@ test('department upload accepts .txt MRR-only lists', () => {
   const ui = read('ui.js');
   assert.match(index, /id="file-input"[^>]*accept="\.csv,\.txt"/, 'department file picker should allow .txt');
   assert.ok(ui.includes('async function readMrrFile('), 'ui.js should define readMrrFile');
-  assert.match(ui, /parseMrrList\(text/, 'plain-text MRR lists should go through parseMrrList');
+  assert.ok(ui.includes('parseMrrList(parsed.data'), 'MRR lists (.txt or .csv) should go through parseMrrList');
   assert.ok(ui.includes("return 'mrr'"), 'sniffer should classify .txt files as the MRR list');
 });
 

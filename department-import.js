@@ -492,10 +492,46 @@
     }
 
     // ---------- MRR-only list ----------
-    /* Accepts CSV rows with headers (name_last/name_first/hours, or Name/Hours),
-     * OR plain text with one name per line ("Last, First" / "First Last 10"). */
+    /* Accepts any of:
+     * - CSV rows (arrays of cells), headered (name_last/name_first/hours, or
+     *   Name/Hours) or headerless ("Last,First,Hours" per row, or a plain
+     *   text line saved as CSV, e.g. ["Doe", "Jane 10"]);
+     * - objects from headered CSV parsing (PapaParse header:true);
+     * - plain text with one name per line ("Last, First" / "First Last 10"). */
     function parseMrrList(input, defaultHours) {
         const out = [];
+        const pushTextLine = line => {
+            const t = String(line || '').replace(/\t+/g, ' ').trim();
+            if (!t || /^name/i.test(t)) return;
+            const hm = t.match(/[\s,;]+(\d{1,2}(?:\.\d+)?)\s*(?:h|hrs?|hours?)?\s*$/i);
+            const hours = hm ? parseFloat(hm[1]) : defaultHours;
+            const namePart = hm ? t.slice(0, hm.index) : t;
+            const n = splitName(namePart.replace(/[;]+$/, ''));
+            if (n.last) out.push({ ...n, hours });
+        };
+
+        if (Array.isArray(input) && input.length && Array.isArray(input[0])) {
+            // Raw CSV rows (PapaParse header:false).
+            const rows = input.filter(r => Array.isArray(r));
+            const normCell = v => String(v == null ? '' : v).trim().toLowerCase().replace(/[^a-z]/g, '');
+            const headerTokens = new Set([
+                'namelast', 'lastname', 'last', 'surname', 'family',
+                'namefirst', 'firstname', 'first', 'given', 'name', 'fullname',
+                'hours', 'hrs', 'hour', 'numberofhoursworkinginmrr', 'hoursinmrr'
+            ]);
+            if ((rows[0] || []).map(normCell).some(token => headerTokens.has(token))) {
+                const headers = rows[0].map(v => String(v == null ? '' : v).trim());
+                const objects = rows.slice(1)
+                    .filter(r => r.some(c => String(c == null ? '' : c).trim() !== ''))
+                    .map(r => Object.fromEntries(headers.map((h, i) => [h, r[i] ?? ''])));
+                return parseMrrList(objects, defaultHours);
+            }
+            // Headerless: reconstruct each row as a text line ("Doe,Jane,10"
+            // or "Doe,Jane 10") and reuse the plain-text rules.
+            rows.forEach(r => pushTextLine(r.map(c => String(c == null ? '' : c).trim()).join(',')));
+            return out;
+        }
+
         if (Array.isArray(input)) {
             input.forEach(row => {
                 if (!row || typeof row !== 'object') return;
@@ -511,15 +547,7 @@
             });
             return out;
         }
-        String(input || '').split(/\r?\n/).forEach(line => {
-            const t = line.replace(/\t+/g, ' ').trim();
-            if (!t || /^name/i.test(t)) return;
-            const hm = t.match(/[\s,;]+(\d{1,2}(?:\.\d+)?)\s*(?:h|hrs?|hours?)?\s*$/i);
-            const hours = hm ? parseFloat(hm[1]) : defaultHours;
-            const namePart = hm ? t.slice(0, hm.index) : t;
-            const n = splitName(namePart.replace(/[;]+$/, ''));
-            if (n.last) out.push({ ...n, hours });
-        });
+        String(input || '').split(/\r?\n/).forEach(pushTextLine);
         return out;
     }
 

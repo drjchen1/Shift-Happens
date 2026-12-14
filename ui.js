@@ -819,6 +819,8 @@ async function sniffFileType(file) {
         if (/(^|,)"?ResponseId"?(,|$)/.test(firstLine) || /(^|,)"?Q1_\d+(_\d+)?"?(,|$)/.test(firstLine)) return 'people';
         if (/Offered Courses/i.test(head.slice(0, 200)) || (/External Id/.test(head) && /\(Instr\)/.test(head))) return 'teaching';
         if (/name_last|hours working in mrr/i.test(firstLine)) return 'mrr';
+        const headerCells = firstLine.split(',').map(c => c.trim().toLowerCase().replace(/[^a-z]/g, ''));
+        if (headerCells.some(t => ['namelast', 'lastname', 'namefirst', 'firstname', 'last', 'first'].includes(t))) return 'mrr';
     } catch (err) {
         console.warn('Could not read file header', err);
     }
@@ -834,21 +836,14 @@ async function sniffFileType(file) {
 async function readMrrFile(file) {
     const Import = window.ShiftHappensImport;
     const defaultHours = (Import && Import.DEFAULT_RULES.mrrOnlyHours) || 10;
-    if (/\.txt$/i.test(file.name || '')) {
-        const text = await file.text();
-        const firstLine = text.split(/\r?\n/, 1)[0] || '';
-        if (/name_last|hours working in mrr/i.test(firstLine)) {
-            const parsed = await new Promise(res =>
-                Papa.parse(text, { header: true, skipEmptyLines: true, complete: res }));
-            return parsed.data;
-        }
-        if (!Import || typeof Import.parseMrrList !== 'function') return [];
-        return Import.parseMrrList(text, defaultHours)
-            .map(m => ({ name_last: m.last, name_first: m.first, hours: m.hours }));
-    }
+    if (!Import || typeof Import.parseMrrList !== 'function') return [];
+    const text = await file.text();
     const parsed = await new Promise(res =>
-        Papa.parse(file, { header: true, skipEmptyLines: true, complete: res }));
-    return parsed.data;
+        Papa.parse(text, { header: false, skipEmptyLines: true, complete: res }));
+    // parseMrrList handles headered CSV, headerless CSV rows
+    // (Last,First,Hours), and plain-text lines uniformly.
+    return Import.parseMrrList(parsed.data || [], defaultHours)
+        .map(m => ({ name_last: m.last, name_first: m.first, hours: m.hours }));
 }
 
 function detectFileTypeByName(filename) {

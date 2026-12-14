@@ -108,8 +108,8 @@ request status and log entry too.
    PUID/e-mail/name, latest wins, all name variants kept as aliases) +
    UniTime offerings (not-offered sections skipped, co-taught cells split,
    every overlapped hourly slot blocked) + MRR-only list (CSV rows, pasted
-   names, or a plain-text `.txt` file — `readMrrFile` in `ui.js` normalizes
-   all three; unknown-content `.txt` files sniff as the MRR list) →
+   names, a plain-text `.txt` file, or headerless/headered CSV rows —
+   `readMrrFile` in `ui.js` normalizes all of these via `parseMrrList`; unknown-content `.txt` files sniff as the MRR list) →
    `buildRoster({surveys, offerings, mrr, rules})` → instructors +
    a structured `report` rendered by `scheduler-ui.js`. Matching is
    deliberately conservative (`nameScore`): a shared surname with a
