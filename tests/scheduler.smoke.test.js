@@ -855,3 +855,542 @@ test('relocateImprovements moves an assignment next to a back-to-back partner', 
   assert.equal(
     scheduler.state.schedule.Mon['09:30'].length + scheduler.state.schedule.Mon['11:30'].length, 1);
 });
+
+function threePersonRotationFixture(scheduler) {
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30', '11:30'] });
+  scheduler.setRequiredCourses(['MA 16100']);
+  const mk = (id, name, slot, unavail = []) => ({
+    id, name, course: 'MA 16100', sections: 1, unavail, isMRR: false,
+    required: 1, pref: 'No preference', assignments: [slot], assigned: 1
+  });
+  scheduler.state.instructors = [
+    mk('a', 'Aaa, Ann', 'Mon 09:30'),
+    mk('b', 'Bbb, Bob', 'Mon 10:30'),
+    mk('c', 'Ccc, Cat', 'Mon 11:30')
+  ];
+  const entry = id => scheduler.state.instructors.find(i => i.id === id);
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [{ instructorId: 'a', name: entry('a').name, course: 'MA 16100', isMRR: false }],
+      '10:30': [{ instructorId: 'b', name: entry('b').name, course: 'MA 16100', isMRR: false }],
+      '11:30': [{ instructorId: 'c', name: entry('c').name, course: 'MA 16100', isMRR: false }]
+    }
+  };
+  scheduler.saveHistory(); // mirrors the initial snapshot runScheduler saves
+  return scheduler.state.instructors;
+}
+
+test('buildRotationPlan builds a 3-way cycle and applyAssignmentPlan lands it atomically with a log entry', () => {
+  const scheduler = createScheduler();
+  threePersonRotationFixture(scheduler);
+
+  const plan = scheduler.buildRotationPlan({
+    requestId: 'req-cycle',
+    title: 'Cycle trade',
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 09:30' },
+      { instructorId: 'b', slotId: 'Mon 10:30' },
+      { instructorId: 'c', slotId: 'Mon 11:30' }
+    ]
+  });
+  assert.ok(plan, scheduler.lastPlanError || 'expected a plan');
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(plan.assignmentsByInstructor).map(([k, v]) => [k, [...v]])),
+    { a: ['Mon 10:30'], b: ['Mon 11:30'], c: ['Mon 09:30'] });
+  assert.equal(plan.metrics.coverageGapsBefore, 0);
+  assert.equal(plan.metrics.coverageGapsAfter, 0);
+  assert.equal(plan.metrics.conflicts.length, 0);
+  assert.equal(plan.warnings.filter(w => w.type === 'course-mismatch').length, 0,
+    'same-course cycle should not warn');
+
+  assert.equal(scheduler.applyAssignmentPlan(plan), true);
+  assert.deepEqual(scheduler.state.instructors.map(i => [...i.assignments]), [
+    ['Mon 10:30'], ['Mon 11:30'], ['Mon 09:30']
+  ]);
+  assert.equal(scheduler.state.schedule.Mon['09:30'][0].instructorId, 'c');
+  assert.equal(scheduler.state.changeLog.length, 1);
+  assert.equal(scheduler.state.changeLog[0].requestId, 'req-cycle');
+  assert.equal(scheduler.state.changeLog[0].kind, 'cycle');
+
+  scheduler.undo();
+  assert.deepEqual(scheduler.state.instructors.map(i => [...i.assignments]), [
+    ['Mon 09:30'], ['Mon 10:30'], ['Mon 11:30']
+  ]);
+});
+
+test('buildRotationPlan validates rows; applyAssignmentPlan rejects unavailable targets atomically', () => {
+  const scheduler = createScheduler();
+  const [a] = threePersonRotationFixture(scheduler);
+  a.unavail = ['Mon 10:30'];
+
+  assert.equal(scheduler.buildRotationPlan({ entries: [{ instructorId: 'a', slotId: 'Mon 09:30' }] }), null);
+  assert.match(scheduler.lastPlanError, /at least two/);
+  assert.equal(scheduler.buildRotationPlan({
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 09:30' },
+      { instructorId: 'a', slotId: 'Mon 10:30' }
+    ]
+  }), null);
+  assert.match(scheduler.lastPlanError, /appears twice/);
+  assert.equal(scheduler.buildRotationPlan({
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 11:30' },
+      { instructorId: 'b', slotId: 'Mon 10:30' }
+    ]
+  }), null);
+  assert.match(scheduler.lastPlanError, /not currently assigned/);
+
+  const plan = scheduler.buildRotationPlan({
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 09:30' },
+      { instructorId: 'b', slotId: 'Mon 10:30' }
+    ]
+  });
+  assert.ok(plan);
+  assert.equal(plan.metrics.conflicts.length, 1);
+  const assignmentsBefore = JSON.stringify(scheduler.state.instructors.map(i => i.assignments));
+  const historyBefore = scheduler.state.history.length;
+  assert.equal(scheduler.applyAssignmentPlan(plan), false);
+  assert.match(scheduler.lastPlanError, /unavailable/);
+  assert.equal(JSON.stringify(scheduler.state.instructors.map(i => i.assignments)), assignmentsBefore);
+  assert.equal(scheduler.state.history.length, historyBefore);
+
+  assert.equal(scheduler.applyAssignmentPlan(plan, { allowUnavailable: true }), true);
+  assert.deepEqual([...a.assignments], ['Mon 10:30']);
+});
+
+test('generateGroupReshuffle rearranges a group within its slot pool respecting blocks', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30', '11:30'] });
+  scheduler.setRequiredCourses([]);
+  const mk = (id, name, slot, unavail) => ({
+    id, name, course: 'MA 16100', sections: 1, unavail, isMRR: false,
+    required: 1, pref: 'No preference', assignments: [slot], assigned: 1
+  });
+  scheduler.state.instructors = [
+    mk('a', 'Aaa, Ann', 'Mon 09:30', ['Mon 10:30']),
+    mk('b', 'Bbb, Bob', 'Mon 10:30', ['Mon 11:30']),
+    mk('c', 'Ccc, Cat', 'Mon 11:30', ['Mon 09:30'])
+  ];
+  const entry = (id, name) => ({ instructorId: id, name, course: 'MA 16100', isMRR: false });
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [entry('a', 'Aaa, Ann')],
+      '10:30': [entry('b', 'Bbb, Bob')],
+      '11:30': [entry('c', 'Ccc, Cat')]
+    }
+  };
+
+  const result = scheduler.generateGroupReshuffle({ instructorIds: ['a', 'b', 'c'] });
+  assert.ok(result.candidates.length >= 1, scheduler.lastPlanError || 'expected candidates');
+  const best = result.candidates[0];
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(best.assignmentsByInstructor).map(([k, v]) => [k, [...v]])),
+    { a: ['Mon 11:30'], b: ['Mon 09:30'], c: ['Mon 10:30'] });
+  assert.equal(scheduler.applyAssignmentPlan(best), true);
+  assert.deepEqual(
+    Object.fromEntries(scheduler.state.instructors.map(i => [i.id, [...i.assignments]])),
+    { a: ['Mon 11:30'], b: ['Mon 09:30'], c: ['Mon 10:30'] });
+});
+
+test('generateGroupReshuffle can use empty slots to meet higher target counts', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30', '11:30', '12:30'] });
+  scheduler.setRequiredCourses([]);
+  scheduler.state.instructors = [
+    {
+      id: 'a', name: 'Aaa, Ann', course: 'MA 16100', sections: 1, unavail: ['Mon 11:30'],
+      isMRR: false, required: 2, pref: 'No preference', assignments: ['Mon 09:30'], assigned: 1
+    },
+    {
+      id: 'b', name: 'Bbb, Bob', course: 'MRR', sections: 1, unavail: [],
+      isMRR: true, required: 1, pref: 'No preference', assignments: ['Mon 10:30'], assigned: 1
+    }
+  ];
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [{ instructorId: 'a', name: 'Aaa, Ann', course: 'MA 16100', isMRR: false }],
+      '10:30': [{ instructorId: 'b', name: 'Bbb, Bob', course: 'MRR', isMRR: true }],
+      '11:30': [], '12:30': []
+    }
+  };
+
+  const result = scheduler.generateGroupReshuffle({
+    instructorIds: ['a', 'b'], includeEmpty: true, targetCounts: { a: 2, b: 1 }
+  });
+  assert.ok(result.candidates.length >= 1, scheduler.lastPlanError || 'expected candidates');
+  const plan = result.candidates[0];
+  assert.equal(plan.assignmentsByInstructor.a.length, 2);
+  assert.equal(plan.assignmentsByInstructor.b.length, 1);
+  assert.equal(plan.assignmentsByInstructor.a.includes('Mon 11:30'), false);
+  const allSlots = [...plan.assignmentsByInstructor.a, ...plan.assignmentsByInstructor.b];
+  assert.equal(new Set(allSlots).size, 3);
+});
+
+test('getFillCandidates ranks available staff ahead of unavailable and excludes occupants', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30'] });
+  scheduler.setRequiredCourses([]);
+  scheduler.state.instructors = [
+    {
+      id: 'a', name: 'Avail, Ann', course: 'MA 16100', sections: 1, unavail: [],
+      isMRR: false, required: 2, pref: 'No preference', assignments: ['Mon 10:30'], assigned: 1
+    },
+    {
+      id: 'b', name: 'Blocked, Bob', course: 'MRR', sections: 2, unavail: ['Mon 09:30'],
+      isMRR: true, required: 2, pref: 'No preference', assignments: [], assigned: 0
+    },
+    {
+      id: 'c', name: 'Current, Cat', course: 'MA 16200', sections: 1, unavail: [],
+      isMRR: false, required: 1, pref: 'No preference', assignments: ['Mon 09:30'], assigned: 1
+    }
+  ];
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [{ instructorId: 'c', name: 'Current, Cat', course: 'MA 16200', isMRR: false }],
+      '10:30': [{ instructorId: 'a', name: 'Avail, Ann', course: 'MA 16100', isMRR: false }]
+    }
+  };
+
+  const fill = scheduler.getFillCandidates('Mon 09:30');
+  assert.equal(fill.occupantCount, 1);
+  assert.deepEqual(fill.candidates.map(c => c.instructorId), ['a', 'b']);
+  assert.equal(fill.candidates[0].unavailable, false);
+  assert.equal(fill.candidates[1].unavailable, true);
+  assert.equal(Number.isFinite(fill.candidates[0].score), true);
+  assert.equal(scheduler.getFillCandidates('Fri 09:30'), null);
+});
+
+test('diffSchedules pairs moved assignments and setBaselineSchedule snapshots state', () => {
+  const scheduler = createScheduler();
+  const entry = (instructorId, name) => ({ instructorId, name, course: 'MA 16100', isMRR: false });
+  const baseline = {
+    Mon: {
+      '09:30': [entry('a', 'Aaa, Ann')],
+      '10:30': [entry('b', 'Bbb, Bob')]
+    }
+  };
+  const current = {
+    Mon: {
+      '09:30': [],
+      '10:30': [entry('a', 'Aaa, Ann')],
+      '11:30': [entry('c', 'Ccc, Cat')]
+    }
+  };
+  const diff = scheduler.diffSchedules(baseline, current);
+  assert.deepEqual([...diff.moved.map(m => `${m.name}|${m.fromSlotId}|${m.toSlotId}`)], [
+    'Aaa, Ann|Mon 09:30|Mon 10:30'
+  ]);
+  assert.deepEqual([...diff.added.map(x => x.name)], ['Ccc, Cat']);
+  assert.deepEqual([...diff.removed.map(x => x.name)], ['Bbb, Bob']);
+
+  scheduler.state.schedule = JSON.parse(JSON.stringify(baseline));
+  const at = scheduler.setBaselineSchedule();
+  assert.ok(at);
+  assert.equal(JSON.stringify(scheduler.state.baselineSchedule), JSON.stringify(baseline));
+});
+
+test('sessions round-trip change requests, change log, and baseline; legacy sessions default them', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30'] });
+  scheduler.state.instructors = [
+    {
+      id: 'a', name: 'Aaa, Ann', course: 'MA 16100', sections: 1, unavail: [],
+      isMRR: false, required: 1, pref: 'Yes', assignments: ['Mon 09:30'], assigned: 1
+    },
+    {
+      id: 'b', name: 'Bbb, Bob', course: 'MRR', sections: 1, unavail: [],
+      isMRR: true, required: 1, pref: 'No preference', assignments: ['Mon 10:30'], assigned: 1
+    }
+  ];
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [{ instructorId: 'a', name: 'Aaa, Ann', course: 'MA 16100', isMRR: false }],
+      '10:30': [{ instructorId: 'b', name: 'Bbb, Bob', course: 'MRR', isMRR: true }]
+    }
+  };
+  const req = scheduler.createChangeRequest({
+    title: 'Ann swaps with Bob', type: 'direct', status: 'applied',
+    participants: ['a', 'b'],
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 09:30' },
+      { instructorId: 'b', slotId: 'Mon 10:30' }
+    ],
+    notes: 'agreed by email'
+  });
+  scheduler.appendChangeLog({
+    requestId: req.id, title: req.title, kind: 'direct',
+    changes: [{ instructorId: 'a', name: 'Aaa, Ann', fromSlotId: 'Mon 09:30', toSlotId: 'Mon 10:30' }]
+  });
+  scheduler.setBaselineSchedule();
+
+  const json = scheduler.exportSessionJSON();
+  const restored = createScheduler();
+  assert.equal(restored.importSessionJSON(json), true);
+  assert.equal(restored.state.changeRequests.length, 1);
+  assert.equal(restored.state.changeRequests[0].id, req.id);
+  assert.equal(restored.state.changeRequests[0].title, 'Ann swaps with Bob');
+  assert.equal(restored.state.changeRequests[0].notes, 'agreed by email');
+  assert.equal(restored.state.changeLog.length, 1);
+  assert.equal(restored.state.baselineSchedule.Mon['09:30'][0].instructorId, 'a');
+
+  const legacy = createScheduler();
+  assert.equal(legacy.importSessionJSON({
+    instructors: [{
+      name: 'Legacy, Lee', course: 'MA 16100', required: 1, assigned: 1,
+      assignments: ['Mon 09:30'], unavail: [], isMRR: false
+    }],
+    schedule: { Mon: { '09:30': [{ name: 'Legacy, Lee', course: 'MA 16100', isMRR: false }] } }
+  }), true);
+  assert.deepEqual([...legacy.state.changeRequests], []);
+  assert.ok(legacy.state.baselineSchedule, 'legacy import should baseline the loaded schedule');
+});
+
+test('direct trade swaps only the listed slots and preserves other assignments; cross-course trades warn', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon', 'Tue'], [], {
+    Mon: ['09:30', '10:30', '11:30'],
+    Tue: ['09:30']
+  });
+  scheduler.setRequiredCourses([]);
+  scheduler.state.instructors = [
+    {
+      id: 'a', name: 'Aaa, Ann', course: 'MA 16100', sections: 2, unavail: [],
+      isMRR: false, required: 2, pref: 'No preference',
+      assignments: ['Mon 09:30', 'Mon 11:30'], assigned: 2
+    },
+    {
+      id: 'b', name: 'Bbb, Bob', course: 'MA 16200', sections: 2, unavail: [],
+      isMRR: false, required: 2, pref: 'No preference',
+      assignments: ['Mon 10:30', 'Tue 09:30'], assigned: 2
+    }
+  ];
+  const entry = (id, name, course) => ({ instructorId: id, name, course, isMRR: false });
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [entry('a', 'Aaa, Ann', 'MA 16100')],
+      '10:30': [entry('b', 'Bbb, Bob', 'MA 16200')],
+      '11:30': [entry('a', 'Aaa, Ann', 'MA 16100')]
+    },
+    Tue: { '09:30': [entry('b', 'Bbb, Bob', 'MA 16200')] }
+  };
+  scheduler.saveHistory();
+
+  const plan = scheduler.buildRotationPlan({
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 09:30' },
+      { instructorId: 'b', slotId: 'Mon 10:30' }
+    ]
+  });
+  assert.ok(plan, scheduler.lastPlanError || 'expected a plan');
+  // Only the traded slots change; Mon 11:30 (Ann) and Tue 09:30 (Bob) survive.
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(plan.assignmentsByInstructor).map(([k, v]) => [k, [...v].sort()])),
+    { a: ['Mon 10:30', 'Mon 11:30'], b: ['Mon 09:30', 'Tue 09:30'] });
+  assert.deepEqual([...plan.metrics.hours.map(h => [h.before, h.after])], [[2, 2], [2, 2]]);
+  // Different courses (MA 16100 vs MA 16200) must surface a warning, once.
+  const courseWarnings = plan.warnings.filter(w => w.type === 'course-mismatch');
+  assert.equal(courseWarnings.length, 1);
+  assert.match(courseWarnings[0].message, /not assigned to the same course/);
+
+  assert.equal(scheduler.applyAssignmentPlan(plan), true);
+  const byId = Object.fromEntries(scheduler.state.instructors.map(i => [i.id, [...i.assignments].sort()]));
+  assert.deepEqual(byId, { a: ['Mon 10:30', 'Mon 11:30'], b: ['Mon 09:30', 'Tue 09:30'] });
+  assert.equal(scheduler.state.schedule.Mon['11:30'].length, 1);
+  assert.equal(scheduler.state.schedule.Tue['09:30'].length, 1);
+});
+
+test('trades involving MRR staff get an informational dynamic-course note instead of a mismatch warning', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon', 'Tue', 'Wed'], [], {
+    Mon: ['09:30', '10:30', '11:30'],
+    Tue: ['09:30'],
+    Wed: ['09:30']
+  });
+  scheduler.setRequiredCourses([]);
+  scheduler.state.instructors = [
+    {
+      id: 'a', name: 'Aaa, Ann', course: 'MA 16100', sections: 2, unavail: [],
+      isMRR: false, required: 2, pref: 'No preference',
+      assignments: ['Mon 09:30', 'Mon 11:30'], assigned: 2
+    },
+    {
+      id: 'b', name: 'Bbb, Bob', course: 'MRR', sections: 2, unavail: [],
+      isMRR: true, required: 2, pref: 'No preference',
+      assignments: ['Mon 10:30', 'Tue 09:30'], assigned: 2
+    },
+    {
+      id: 'c', name: 'Ccc, Cat', course: 'MRR', sections: 1, unavail: [],
+      isMRR: true, required: 1, pref: 'No preference',
+      assignments: ['Wed 09:30'], assigned: 1
+    }
+  ];
+  const entry = (id, name, course, isMRR) => ({ instructorId: id, name, course, isMRR });
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [entry('a', 'Aaa, Ann', 'MA 16100', false)],
+      '10:30': [entry('b', 'Bbb, Bob', 'MRR', true)],
+      '11:30': [entry('a', 'Aaa, Ann', 'MA 16100', false)]
+    },
+    Tue: { '09:30': [entry('b', 'Bbb, Bob', 'MRR', true)] },
+    Wed: { '09:30': [entry('c', 'Ccc, Cat', 'MRR', true)] }
+  };
+  scheduler.saveHistory();
+
+  const plan = scheduler.buildRotationPlan({
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 09:30' },
+      { instructorId: 'b', slotId: 'Mon 10:30' }
+    ]
+  });
+  assert.ok(plan, scheduler.lastPlanError || 'expected a plan');
+  assert.equal(plan.warnings.filter(w => w.type === 'course-mismatch').length, 0);
+  const mrrNotes = plan.warnings.filter(w => w.type === 'course-mismatch-mrr');
+  assert.equal(mrrNotes.length, 1);
+  assert.equal(mrrNotes[0].severity, 'info');
+  assert.match(mrrNotes[0].message, /Bbb, Bob is MRR staff/);
+  assert.match(mrrNotes[0].message, /assigned dynamically per slot/);
+
+  // MRR ↔ MRR trades raise neither a warning nor a note.
+  const mrrPairPlan = scheduler.buildRotationPlan({
+    entries: [
+      { instructorId: 'b', slotId: 'Mon 10:30' },
+      { instructorId: 'c', slotId: 'Wed 09:30' }
+    ]
+  });
+  assert.ok(mrrPairPlan, scheduler.lastPlanError || 'expected a plan');
+  assert.equal(mrrPairPlan.warnings.filter(w => w.type.startsWith('course-mismatch')).length, 0);
+
+  assert.equal(scheduler.applyAssignmentPlan(plan), true);
+  assert.deepEqual([...scheduler.state.instructors[0].assignments].sort(), ['Mon 10:30', 'Mon 11:30']);
+  assert.deepEqual([...scheduler.state.instructors[1].assignments].sort(), ['Mon 09:30', 'Tue 09:30']);
+});
+
+test('a blank course covers nothing: missing-core and feasibility treat it as unqualified everywhere', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30'] });
+  scheduler.state.config.coreCourses = ['MA 16100', 'MA 16200'];
+  const missing = scheduler.getMissingCoreForEntries([{ name: 'Blank, B', course: '', isMRR: false }]);
+  assert.deepEqual([...missing], ['MA 16100', 'MA 16200']);
+
+  scheduler.state.instructors = [{
+    id: 'x', name: 'Blank, B', course: '', sections: 0, unavail: [], isMRR: false,
+    required: 0, pref: 'No preference', assignments: [], assigned: 0
+  }];
+  const report = scheduler.getFeasibilityReport();
+  assert.equal(report.issues.filter(i => i.type === 'unserviceable-core-course').length, 2);
+});
+
+test('legacy duplicate-name entries are disambiguated by course/held slot and survive re-save', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30'] });
+  const ok = scheduler.importSessionJSON({
+    instructors: [
+      { name: 'Lee, Alex', course: 'MA 16100', required: 1, assigned: 1, assignments: ['Mon 09:30'], unavail: [], isMRR: false },
+      { name: 'Lee, Alex', course: 'MA 16200', required: 1, assigned: 1, assignments: ['Mon 09:30'], unavail: [], isMRR: false }
+    ],
+    schedule: {
+      Mon: {
+        '09:30': [
+          { name: 'Lee, Alex', course: 'MA 16100', isMRR: false },
+          { name: 'Lee, Alex', course: 'MA 16200', isMRR: false }
+        ]
+      }
+    }
+  });
+  assert.equal(ok, true);
+  const [lee1, lee2] = scheduler.state.instructors;
+  assert.deepEqual([...scheduler.state.schedule.Mon['09:30'].map(e => e.instructorId)], [lee1.id, lee2.id]);
+
+  const resaved = JSON.parse(scheduler.exportSessionJSON());
+  assert.deepEqual([...resaved.schedule.Mon['09:30'].map(e => e.instructorId)], [lee1.id, lee2.id],
+    're-saved sessions keep the disambiguated IDs');
+
+  // Removing one Lee from the shared slot leaves the other Lee intact.
+  assert.equal(scheduler.removeStaffFromSlot(lee1.id, 'Mon 09:30'), true);
+  assert.deepEqual([...scheduler.state.schedule.Mon['09:30'].map(e => e.instructorId)], [lee2.id]);
+  assert.deepEqual([...lee2.assignments], ['Mon 09:30']);
+  assert.deepEqual([...lee1.assignments], []);
+});
+
+test('legacy findBestMatch no longer matches on last name alone when first names disagree', () => {
+  const scheduler = createScheduler();
+  const people = [{
+    fullName: 'Lee, Alex', lastName: 'lee', firstName: 'alex',
+    parts: new Set(['lee', 'alex'])
+  }];
+  assert.equal(scheduler.findBestMatch('Lee, Jordan', people), null);
+  assert.equal(scheduler.findBestMatch('Lee, Alex', people), people[0]);
+});
+
+test('undoing an applied plan reverts the linked request status and change log', () => {
+  const scheduler = createScheduler();
+  threePersonRotationFixture(scheduler);
+  const req = scheduler.createChangeRequest({
+    type: 'direct', status: 'reviewing', participants: ['a', 'b'],
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 09:30' },
+      { instructorId: 'b', slotId: 'Mon 10:30' }
+    ]
+  });
+  const plan = scheduler.buildRotationPlan({
+    requestId: req.id,
+    entries: [
+      { instructorId: 'a', slotId: 'Mon 09:30' },
+      { instructorId: 'b', slotId: 'Mon 10:30' }
+    ]
+  });
+  assert.ok(plan, scheduler.lastPlanError || 'expected a plan');
+  assert.equal(scheduler.applyAssignmentPlan(plan), true);
+  assert.equal(scheduler.state.changeRequests[0].status, 'applied');
+  assert.equal(scheduler.state.changeLog.length, 1);
+
+  scheduler.undo();
+  assert.equal(scheduler.state.changeRequests[0].status, 'reviewing');
+  assert.equal(scheduler.state.changeLog.length, 0);
+
+  scheduler.redo();
+  assert.equal(scheduler.state.changeRequests[0].status, 'applied');
+  assert.equal(scheduler.state.changeLog.length, 1);
+});
+
+test('processSingleFile rejects out-of-range times in unavailability tokens', async () => {
+  const scheduler = createScheduler();
+  await scheduler.processSingleFile([{
+    Instructor: 'Clock, Casey', Course: 'MA 16100', Sections: '1',
+    'Total Unavailability': 'Mon 09:30, Tue 99:99, Wed 10:60'
+  }]);
+  const casey = scheduler.state.instructors.find(i => i.name === 'Clock, Casey');
+  assert.deepEqual([...casey.unavail], ['Mon 09:30']);
+  assert.ok(scheduler.state.importReport.singleFileIssues
+    .some(m => m.includes('Tue 99:99') && m.includes('Wed 10:60')));
+});
+
+test('undo steps back exactly one action at a time across consecutive moves', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30', '11:30'] });
+  scheduler.state.instructors = [{
+    id: 'inst-a', name: 'Step, Sally', course: 'MA 16100', sections: 1,
+    unavail: [], isMRR: false, required: 1, pref: 'No preference',
+    assignments: ['Mon 09:30'], assigned: 1
+  }];
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [{ instructorId: 'inst-a', name: 'Step, Sally', course: 'MA 16100', isMRR: false }],
+      '10:30': [], '11:30': []
+    }
+  };
+  scheduler.saveHistory(); // mirrors the post-generation baseline
+
+  scheduler.moveStaff('inst-a', 'Mon 09:30', 'Mon 10:30');
+  scheduler.moveStaff('inst-a', 'Mon 10:30', 'Mon 11:30');
+  assert.deepEqual([...scheduler.state.instructors[0].assignments], ['Mon 11:30']);
+
+  scheduler.undo();
+  assert.deepEqual([...scheduler.state.instructors[0].assignments], ['Mon 10:30'],
+    'first undo returns to the intermediate slot, not the start');
+  scheduler.undo();
+  assert.deepEqual([...scheduler.state.instructors[0].assignments], ['Mon 09:30']);
+  scheduler.redo();
+  assert.deepEqual([...scheduler.state.instructors[0].assignments], ['Mon 10:30']);
+});

@@ -21,8 +21,9 @@ Built with modern **HTML5**, **CSS3**, and vanilla JavaScript (ES6+), Shift Happ
 ### 🖱️ Live editing
 - 🖐️ **Click-to-Assign Hours** *(new)*: click a staff card in the sidebar (or its **Assign hours** button) to open a placement window listing every active slot — **available** slots assign with one click, **unavailable** slots are shown and can be overridden after a confirmation, and **already-assigned** slots are marked. Overrides stay visible as ⚠ conflict badges on the calendar.
 - 🔄 **Drag-and-Drop & Swapping**: drag staff between slots, drag one card onto another to swap, remove assignments with the × on a card, or use the **Swap Staff** modal for distant trades.
+- 📥 **Change Requests workspace** *(new)*: track instructor trade requests in an inbox with statuses instead of email threads. Build **direct trades**, **multi-way cycles** (A→B→C→A), or a **group reshuffle** (“X, Y and Z worked something out — auto-arrange their current slots, optionally plus empty slots”), preview the impact (hours, coverage gaps, conflicts, score delta), and apply everything **atomically** with one Undo. Applied plans land in a persistent **change log** saved with your session; requests import/export as CSV. Clicking an empty calendar slot opens a ranked **“fill this slot”** finder, and a **baseline snapshot** powers a “changes since baseline” export.
 - 👥 **Filterable Staff Roster**: collapsible sidebar with live progress, B2B badges, tooltips, hover cross-highlighting, a name/course **filter box**, and click-to-locate from the grid.
-- 🌡️ **Availability Heatmap** (with exact depth on hover), **Full View** high-density mode, and **50-step Undo/Redo**.
+- 🌡️ **Availability Heatmap** (with exact depth on hover), **Full View** high-density mode, and **Undo/Redo** (50-state history).
 - ⌨️ **Keyboard-friendly**: staff cards, dialogs (Esc to close, focus trapped), course/constraint chips, and slot buttons all work without a mouse; animations respect `prefers-reduced-motion`.
 
 ### 💾 Saving, printing & exporting
@@ -41,7 +42,7 @@ Built with modern **HTML5**, **CSS3**, and vanilla JavaScript (ES6+), Shift Happ
 | **1. Choose a source** | Upload a consolidated roster CSV, drop the raw department files (Qualtrics + UniTime + MRR list), build a roster manually, load a saved session, or restore an autosave. **Try sample schedule** loads the practice roster directly when served over HTTP. |
 | **2. Review the roster** | Check instructors, required hours, preferences, and unavailable slots. An **Import summary** flags anything that needs a human. |
 | **3. Configure the schedule** | Set operating days/times, scheduling priorities, required courses — and, for department imports, the advanced hour rules. |
-| **4. Generate and refine** | Create the schedule, read feasibility/coverage alerts, then drag, click-assign, swap, undo/redo, save, print, or export. |
+| **4. Generate and refine** | Create the schedule, read feasibility/coverage alerts, then drag, click-assign, swap, file and apply change requests, undo/redo, save, print, or export. |
 
 ---
 
@@ -55,7 +56,7 @@ Built with modern **HTML5**, **CSS3**, and vanilla JavaScript (ES6+), Shift Happ
   
   In the fall, drop both. Repeat submissions (same PUID, e-mail, or name) collapse to the latest; recipient names, embedded-data names, and signatures are kept as matching aliases.
 - **UniTime offerings export** for the whole department. Co-taught cells split; every hourly slot a class overlaps is blocked, including non-MRR courses.
-- **Special MRR-only TAs**: paste names (one per line, optional hours) or drop the list CSV (`name_last`, `name_first`, hours).
+- **Special MRR-only TAs**: paste names (one per line, optional hours), drop a plain-text **`.txt`** list (one name per line, optional trailing hours), or drop the list CSV (`name_last`, `name_first`, hours).
 
 Department rules default to the Purdue Mathematics MRR memo (in `DEFAULT_RULES` in `department-import.js`) and can be adjusted **in the UI** under *Advanced: department hour rules* on the upload screen — hours per section by course, rounding, MRR-only hours, TA section-size/coordinator heuristics, LTL exclusion. Faculty are recognised because they never take the TA survey; MA 15300 undergraduates/lecturers are skipped quietly, while graduate TAs teaching 15300 are matched and credited. Teaching TAs missing from every survey are still scheduled (teaching times blocked) and flagged in the import summary.
 
@@ -121,7 +122,7 @@ npm install       # once, only for the optional browser test below
 npm run test:e2e  # optional: real-Chrome smoke test of the main flows (needs Chrome/Chromium)
 ```
 
-Covered: conflict prevention, custom slot configs, move/swap/remove/undo/redo consistency, duplicate-name safety (stable IDs), CSV parsing + row-level error reporting, session validation & redaction, fuzzy name matching, department-import rules, MRR coverage, feasibility explanations, click-to-assign placement logic, print styles, and UI structure/escaping invariants. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#testing) for the honest gaps (the inline UI handlers are exercised by the browser smoke test rather than unit tests).
+Covered: conflict prevention, custom slot configs, move/swap/remove/undo/redo consistency, duplicate-name safety (stable IDs), CSV parsing + row-level error reporting, session validation & redaction, fuzzy name matching, department-import rules, MRR coverage, feasibility explanations, click-to-assign placement logic, change-request plans (rotation validation, atomic apply, group reshuffle solver, fill-slot ranking, baseline diff), print styles, and UI structure/escaping invariants. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#testing) for the honest gaps (the inline UI handlers are exercised by the browser smoke test rather than unit tests).
 
 ## 🤝 Contributing & security
 

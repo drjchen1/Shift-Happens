@@ -41,7 +41,10 @@
         excludeLTL: true,
         // Section-size cutoff used to tell TA-run sections from large faculty lectures.
         taSectionMaxLimit: 50,
-        // An instructor co-teaching this many sections of one course is the coordinator.
+        // An instructor co-teaching sections of one course with at least
+        // this many *different* partners is the coordinator. (Counting
+        // sections alone would also flag a TA who co-teaches 3+ sections
+        // with the same coordinator.)
         coordinatorMinSections: 3,
         // Courses normally taught by people who never take the TA survey and never
         // work in the MRR (MA 15300: undergraduate math-ed majors and lecturers).
@@ -362,26 +365,65 @@
      * survey or several. The latest submission wins; the merged record remembers
      * every name the person used so either one can be matched to UniTime. */
     function mergePeople(records) {
-        const sorted = records.slice().sort((a, b) => String(a.recorded).localeCompare(String(b.recorded)));
+        const timestamp = rec => {
+            const t = Date.parse(rec.recorded || '');
+            return Number.isFinite(t) ? t : null;
+        };
+        const sorted = records.slice().sort((a, b) => {
+            const ta = timestamp(a);
+            const tb = timestamp(b);
+            if (ta !== null && tb !== null && ta !== tb) return ta - tb;
+            return String(a.recorded || '').localeCompare(String(b.recorded || ''));
+        });
         const groups = [];
-        const index = new Map();
-        const keysOf = rec => [
-            rec.puid && rec.puid.length >= 8 ? `p:${rec.puid}` : null,
-            rec.email ? `e:${rec.email}` : null,
-            ...rec.aliases.map(a => `n:${compact(a.last)}|${compact(a.first)}`)
-        ].filter(Boolean);
+        const strongIndex = new Map();   // 'p:<puid>' / 'e:<email>' -> group
+        const nameIndex = new Map();     // 'n:<last>|<first>' -> [groups]
+        const keysOf = rec => ({
+            strong: [
+                rec.puid && rec.puid.length >= 8 ? `p:${rec.puid}` : null,
+                rec.email ? `e:${rec.email}` : null
+            ].filter(Boolean),
+            names: rec.aliases.map(a => `n:${compact(a.last)}|${compact(a.first)}`)
+        });
+        // Two records definitely describe different people when both carry a
+        // PUID (or e-mail) and those values differ — a shared *name* alone
+        // must never collapse them (departments can have two "Alex Lee"s).
+        const identityConflict = (group, rec) => {
+            const puids = new Set(group.all.map(r => r.puid).filter(Boolean));
+            if (rec.puid && puids.size && ![...puids].includes(rec.puid)) return true;
+            const emails = new Set(group.all.map(r => (r.email || '').toLowerCase()).filter(Boolean));
+            if (rec.email && emails.size && !emails.has(rec.email.toLowerCase())) return true;
+            return false;
+        };
+        const indexGroup = (group, rec) => {
+            const { strong, names } = keysOf(rec);
+            strong.forEach(k => { if (!strongIndex.has(k)) strongIndex.set(k, group); });
+            names.forEach(k => {
+                const list = nameIndex.get(k) || [];
+                if (!list.includes(group)) list.push(group);
+                nameIndex.set(k, list);
+            });
+        };
         sorted.forEach(rec => {
-            const keys = keysOf(rec);
-            const hit = keys.map(k => index.get(k)).find(g => g);
+            const { strong, names } = keysOf(rec);
+            let hit = null;
+            for (const k of strong) {
+                const g = strongIndex.get(k);
+                if (g && !identityConflict(g, rec)) { hit = g; break; }
+            }
             if (!hit) {
-                const g = { latest: rec, all: [rec] };
-                groups.push(g);
-                keys.forEach(k => index.set(k, g));
-                return;
+                for (const k of names) {
+                    const g = (nameIndex.get(k) || []).find(gr => !identityConflict(gr, rec));
+                    if (g) { hit = g; break; }
+                }
+            }
+            if (!hit) {
+                hit = { latest: rec, all: [] };
+                groups.push(hit);
             }
             hit.all.push(rec);
             hit.latest = rec; // sorted by date, so this is the newest
-            keys.forEach(k => index.set(k, hit));
+            indexGroup(hit, rec);
         });
         return groups.map(g => {
             const rec = { ...g.latest };
@@ -536,12 +578,17 @@
             });
         });
 
-        // Coordinators co-teach many sections of one course with different TAs.
+        // Coordinators co-teach sections of one course with many *different*
+        // TAs; a TA co-teaching repeatedly with the same coordinator has
+        // only one distinct partner and must not be flagged.
         const coordinators = new Set();
         byInstructor.forEach((secs, name) => {
-            const counts = {};
-            secs.filter(s => s.instructors.length > 1).forEach(s => { counts[s.course] = (counts[s.course] || 0) + 1; });
-            if (Object.values(counts).some(n => n >= R.coordinatorMinSections)) coordinators.add(name);
+            const partnersByCourse = {};
+            secs.filter(s => s.instructors.length > 1).forEach(s => {
+                if (!partnersByCourse[s.course]) partnersByCourse[s.course] = new Set();
+                s.instructors.filter(other => other !== name).forEach(other => partnersByCourse[s.course].add(other));
+            });
+            if (Object.values(partnersByCourse).some(partners => partners.size >= R.coordinatorMinSections)) coordinators.add(name);
         });
         const taSized = s => s.limit == null || s.limit <= R.taSectionMaxLimit;
 

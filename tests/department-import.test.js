@@ -323,3 +323,47 @@ test('generateCSV escapes embedded quotes', () => {
   scheduler.state.instructors = [{ name: 'O"Brien, Pat', course: 'MRR', required: 1, pref: 'Yes', unavail: [] }];
   assert.match(scheduler.generateCSV(), /"O""Brien, Pat"/);
 });
+
+test('plain-text MRR-only list (.txt): CRLF, tabs, header line, and optional hours', () => {
+  const parsed = Import.parseMrrList(
+    'Name - Hours\r\nDoe, Jane 10\r\nSmith, John 5\r\n\tBrown, Bob\t\n\nSingle, Sally\n',
+    10
+  );
+  assert.deepEqual(parsed, [
+    { first: 'Jane', last: 'Doe', hours: 10 },
+    { first: 'John', last: 'Smith', hours: 5 },
+    { first: 'Bob', last: 'Brown', hours: 10 },
+    { first: 'Sally', last: 'Single', hours: 10 }
+  ]);
+});
+
+test('coordinator heuristic counts distinct partners, not co-taught sections', () => {
+  const survey1 = qualtrics([
+    { last: 'Tess', first: 'Tara', email: 'tess@x.edu', puid: '777777777' }
+  ]);
+  const off = offerings([
+    ['MA 16100', '', '900', '950', 'Calc', '', '', '', ''],
+    ['  Lec 1', '1-1', '30', '35', 'Boss, Coord (Instr)\nTess, Tara (Instr)', 'MWF 9:30a-10:20a', 'X', '40', ''],
+    ['  Lec 2', '1-2', '30', '35', 'Boss, Coord (Instr)\nHelp, One (Instr)', 'MWF 10:30a-11:20a', 'X', '40', ''],
+    ['  Lec 3', '1-3', '30', '35', 'Boss, Coord (Instr)\nHelp, Two (Instr)', 'MWF 11:30a-12:20p', 'X', '40', ''],
+    ['  Lec 4', '1-4', '30', '35', 'Boss, Coord (Instr)\nTess, Tara (Instr)', 'MWF 12:30p-1:20p', 'X', '40', ''],
+    ['  Lec 5', '1-5', '30', '35', 'Boss, Coord (Instr)\nTess, Tara (Instr)', 'MWF 1:30p-2:20p', 'X', '40', '']
+  ]);
+  const { instructors, report } = Import.buildRoster({ surveys: [survey1], offerings: off, mrr: '' });
+  const tara = instructors.find(i => i.name === 'Tess, Tara');
+  assert.ok(tara, 'TA co-teaching 3 sections with the same coordinator must be included');
+  assert.equal(tara.required, 3);
+  assert.ok(report.skippedNotInSurvey.some(s => s.startsWith('Boss, Coord')),
+    'the coordinator (3 distinct partners) is still skipped as coordinator');
+});
+
+test('mergePeople does not collapse different people who share a name', () => {
+  const people = Import.parseQualtrics(qualtrics([
+    { last: 'Lee', first: 'Alex', email: 'alex1@x.edu', puid: '001111111', marks: { 'Mon 09:30': 'X' } },
+    { last: 'Lee', first: 'Alex', email: 'alex2@x.edu', puid: '002222222', marks: { 'Tue 10:30': 'X' } }
+  ]));
+  const lees = people.filter(p => p.last === 'Lee');
+  assert.equal(lees.length, 2, 'same-name respondents with different PUIDs/emails stay separate');
+  assert.ok(lees.some(p => [...p.unavail].includes('Mon 09:30')));
+  assert.ok(lees.some(p => [...p.unavail].includes('Tue 10:30')));
+});

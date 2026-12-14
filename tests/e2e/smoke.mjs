@@ -58,10 +58,12 @@ function assert(condition, message) {
 
 const { server, port } = await startServer();
 let browser;
+let activePage = null;
 try {
   const puppeteer = (await import('puppeteer-core')).default;
   browser = await launchBrowser(puppeteer);
   const page = await browser.newPage();
+  activePage = page;
   const pageErrors = [];
   page.on('pageerror', err => pageErrors.push(err.message));
   page.on('console', msg => {
@@ -159,10 +161,150 @@ try {
     { timeout: 5000 });
   assert(true, 'roster filter reports no matches');
 
+  // Reset the popup/override test mutations so the default trade pair is valid.
+  await page.evaluate(() => { undo(); undo(); });
+  await new Promise(r => setTimeout(r, 300));
+
+  // Change-requests workspace: create a direct trade, preview, apply.
+  await page.evaluate(() => openRequestsModal());
+  await page.waitForSelector('#requests-modal', { visible: true, timeout: 5000 });
+  await page.click('#requests-new-btn');
+  await page.waitForSelector('.req-rotation-row', { timeout: 5000 });
+  const rowCount = await page.$$eval('.req-rotation-row', els => els.length);
+  assert(rowCount === 2, `new direct request starts with two trade rows (${rowCount})`);
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach(t => t.remove()));
+  await page.click('#req-preview-btn');
+  await page.waitForSelector('#req-apply-btn', { timeout: 5000 });
+  const previewText = await page.$eval('#req-preview-area', el => el.textContent);
+  assert(/Preview/.test(previewText), 'trade preview renders before applying');
+
+  // Editing a row after previewing invalidates the stale plan...
+  const changedValue = await page.evaluate(() => {
+    const sel = document.querySelector('.req-rotation-row .req-rot-slot');
+    sel.selectedIndex = sel.selectedIndex === 0 ? 1 : 0;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return sel.value;
+  });
+  await page.waitForFunction(() => !document.getElementById('req-apply-btn'), { timeout: 5000 });
+  assert(true, 'editing a trade row invalidates the stale preview');
+  // ...and the edit survives closing and reopening the workspace.
+  await page.evaluate(() => closeRequestsModal());
+  await page.evaluate(() => openRequestsModal());
+  await page.waitForSelector('.req-rotation-row');
+  const persistedValue = await page.evaluate(() =>
+    document.querySelector('.req-rotation-row .req-rot-slot')?.value);
+  assert(persistedValue === changedValue, `row edits persist across close/reopen (${persistedValue})`);
+  // Restore a valid pair (receiver must not already hold the target slot) and re-preview.
+  await page.evaluate(() => {
+    const sch = window.scheduler;
+    const rows = [...document.querySelectorAll('.req-rotation-row')];
+    const insts = rows.map(r => sch.findInstructor(r.querySelector('.req-rot-instructor').value));
+    outer: for (const sa of insts[0].assignments) {
+      for (const sb of insts[1].assignments) {
+        if (sa !== sb && !insts[0].assignments.includes(sb) && !insts[1].assignments.includes(sa)) {
+          const s0 = rows[0].querySelector('.req-rot-slot');
+          s0.value = sa; s0.dispatchEvent(new Event('change', { bubbles: true }));
+          const s1 = rows[1].querySelector('.req-rot-slot');
+          s1.value = sb; s1.dispatchEvent(new Event('change', { bubbles: true }));
+          break outer;
+        }
+      }
+    }
+  });
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach(t => t.remove()));
+  await page.click('#req-preview-btn');
+  await page.waitForSelector('#req-apply-btn', { timeout: 5000 });
+
+  await page.click('#req-apply-btn');
+  await page.waitForFunction(
+    () => document.getElementById('req-status')?.value === 'applied'
+      || (() => { const m = document.getElementById('confirm-modal'); return m && m.style.display !== 'none' && !m.classList.contains('hidden'); })(),
+    { timeout: 5000 });
+  const needsConfirm = await page.evaluate(() => {
+    const m = document.getElementById('confirm-modal');
+    return m && m.style.display !== 'none' && !m.classList.contains('hidden');
+  });
+  if (needsConfirm) {
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#confirm-modal-buttons button')]
+        .find(b => b.textContent.trim() === 'Confirm').click();
+    });
+  }
+  await page.waitForFunction(
+    () => document.getElementById('req-status')?.value === 'applied',
+    { timeout: 5000 });
+  const appliedCount = await page.evaluate(() =>
+    window.scheduler.state.changeRequests.filter(r => r.status === 'applied').length);
+  assert(appliedCount >= 1, 'applied plan marks the request applied');
+  await page.keyboard.press('Escape');
+  await new Promise(r => setTimeout(r, 200));
+
+  // Fill-this-slot finder.
+  await page.evaluate(() => openFillSlotModal('Mon 09:30'));
+  await page.waitForSelector('#fill-modal', { visible: true, timeout: 5000 });
+  const candidateRows = await page.$$eval('.fill-candidate-row', els => els.length);
+  assert(candidateRows > 0, `fill finder lists candidates (${candidateRows})`);
+  await page.keyboard.press('Escape');
+  await new Promise(r => setTimeout(r, 200));
+  const fillStillOpen = await page.evaluate(() => {
+    const m = document.getElementById('fill-modal');
+    return m.style.display !== 'none' && !m.classList.contains('hidden');
+  });
+  assert(!fillStillOpen, 'Esc closes the fill finder');
+
+  // Baseline snapshot + diff are wired.
+  const baselineOk = await page.evaluate(() => {
+    setBaselineFromUI();
+    const diff = window.scheduler.diffSchedules(
+      window.scheduler.state.baselineSchedule, window.scheduler.state.schedule);
+    return !!window.scheduler.state.baselineAt && typeof diff.added.length === 'number';
+  });
+  assert(baselineOk, 'baseline can be set and diffed from the UI layer');
+
+  // Plain-text (.txt) MRR-only list upload: sniffing + parsing.
+  const txtResult = await page.evaluate(async () => {
+    const file = new File(['Doe, Jane 10\nSmith, John\n'], 'mrr_only.txt', { type: 'text/plain' });
+    await handleFiles([file]);
+    const rows = await readMrrFile(file);
+    return { storedAs: (typeof files !== 'undefined' && files.mrr) ? files.mrr.name : null, rows };
+  });
+  assert(txtResult.storedAs === 'mrr_only.txt', 'a dropped .txt is classified as the MRR-only list');
+  assert(txtResult.rows.length === 2
+    && txtResult.rows[0].name_last === 'Doe' && txtResult.rows[0].name_first === 'Jane'
+    && Number(txtResult.rows[0].hours) === 10
+    && txtResult.rows[1].name_last === 'Smith',
+    `plain-text MRR list parses to roster rows (${JSON.stringify(txtResult.rows)})`);
+
+  // Starting from an empty roster clears any stale autosave draft.
+  await page.evaluate(() => {
+    localStorage.setItem('shiftHappensDraft.v1', '{"test":1}');
+    window.scheduler.startFromEmpty();
+  });
+  await new Promise(r => setTimeout(r, 900));
+  const autosaveCleared = await page.evaluate(() => localStorage.getItem('shiftHappensDraft.v1') === null);
+  assert(autosaveCleared, 'empty roster clears the autosaved draft');
+
   assert(pageErrors.length === 0, `no page errors (got: ${pageErrors.join(' | ') || 'none'})`);
   console.log('\nE2E PASS');
 } catch (err) {
   console.error('\nE2E FAIL:', err.message);
+  try {
+    const state = await (async () => {
+      const page = activePage;
+      return page ? page.evaluate(() => ({
+        url: location.href,
+        lastPlanError: window.scheduler?.lastPlanError || null,
+        toast: document.getElementById('toast-region')?.textContent || '',
+        instructorCount: (window.scheduler?.state?.instructors || []).length,
+        rotationRows: document.querySelectorAll('.req-rotation-row').length,
+        previewHtml: (document.getElementById('req-preview-area')?.innerHTML || '').slice(0, 300),
+        requests: (window.scheduler?.state?.changeRequests || []).map(r => ({
+          type: r.type, status: r.status, entries: r.entries, participants: r.participants,
+        })),
+      })) : null;
+    })();
+    if (state) console.error('diagnostics:', JSON.stringify(state, null, 2));
+  } catch (diagErr) { console.error('diagnostics unavailable:', diagErr.message); }
   process.exitCode = 1;
 } finally {
   if (browser) await browser.close().catch(() => {});

@@ -270,7 +270,7 @@
                 <div class="card">
                     <i data-lucide="files" style="width: 28px; height: 28px;"></i>
                     <strong>Use Department Files</strong>
-                    <p>Drop the files exactly as downloaded: the Qualtrics survey export(s) and the full UniTime offerings export. <strong>In the fall, add both surveys</strong> (continuing TAs and TA screening); their different layouts are both recognized, and people who answered more than once are merged. Then paste the special MRR-only TAs, one per line (or drop Dom's MRR list CSV). Files are recognized by their contents. Shift Happens keeps only TAs who teach MRR courses; skips faculty, coordinators, LTLs, and the MA 15300 undergraduate instructors (graduate TAs teaching 15300 are kept); computes hours (15300/15800/16010/16020: one hour per two sections, rounded up; other MRR courses: one per section; MRR-only TAs: 10); and blocks both survey times and every class each TA teaches. An <strong>Import summary</strong> above the roster lists anything a person should check, such as teaching TAs missing from every survey. The older hand-prepared <code>people.csv</code> / <code>teaching.csv</code> / <code>mrr.csv</code> files still work.</p>
+                    <p>Drop the files exactly as downloaded: the Qualtrics survey export(s) and the full UniTime offerings export. <strong>In the fall, add both surveys</strong> (continuing TAs and TA screening); their different layouts are both recognized, and people who answered more than once are merged. Then paste the special MRR-only TAs, one per line — or drop Dom's MRR list CSV, or a plain-text <code>.txt</code> list with one name per line (optional hours), which is accepted anywhere the CSV list is. Files are recognized by their contents. Shift Happens keeps only TAs who teach MRR courses; skips faculty, coordinators, LTLs, and the MA 15300 undergraduate instructors (graduate TAs teaching 15300 are kept); computes hours (15300/15800/16010/16020: one hour per two sections, rounded up; other MRR courses: one per section; MRR-only TAs: 10); and blocks both survey times and every class each TA teaches. An <strong>Import summary</strong> above the roster lists anything a person should check, such as teaching TAs missing from every survey. The older hand-prepared <code>people.csv</code> / <code>teaching.csv</code> / <code>mrr.csv</code> files still work.</p>
                 </div>
                 <div class="card">
                     <i data-lucide="file-spreadsheet" style="width: 28px; height: 28px; color: var(--success);"></i>
@@ -393,6 +393,21 @@
             <div class="grid-2">
                 <div class="card">
                     <i data-lucide="mouse-pointer-click"></i>
+                    <strong>Change Requests Workspace (Requests button)</strong>
+                    <p>Stop tracking trades in email. Open <strong>Requests</strong> (the badge counts pending items) to file each ask with a status — New, Under review, Applied, Rejected — plus notes in their own words. Three request types share one preview-and-apply flow: <strong>Direct trade</strong> (two people swap specific slots), <strong>Multi-way cycle</strong> (add rows; each person receives the next person&rsquo;s slot, wrapping around), and <strong>Group reshuffle</strong> (<em>“X, Y and Z worked something out”</em> — select the group, optionally include empty slots or a wish-list pool, set target hours and per-person preferred/avoid slots, and let <strong>Auto-arrange</strong> rearrange their current shifts). <strong>Preview plan</strong> shows before&rarr;after slots, hours, coverage gaps, unavailable overrides, and a quality delta; <strong>Apply</strong> lands everything at once (one Undo reverses it) and records the change in a log saved with your session. Requests <strong>Import/Export CSV</strong> for batch intake.</p>
+                </div>
+                <div class="card">
+                    <i data-lucide="grid"></i>
+                    <strong>Fill This Slot Finder</strong>
+                    <p>Click an empty area of any calendar slot to rank every staff member who could take it — available people first (best schedule fit wins), unavailable people last behind an override confirmation. Ideal for covering a gap left by a trade.</p>
+                </div>
+                <div class="card">
+                    <i data-lucide="flag"></i>
+                    <strong>Baseline &amp; Change Diff</strong>
+                    <p>Generation (and loading a session) snapshots a <strong>baseline</strong> automatically; <strong>Set baseline</strong> in the Requests workspace re-snapshots anytime. <strong>Export changes since baseline</strong> downloads a plain-text moved/added/removed summary — handy for &ldquo;here is what changed since the posted schedule.&rdquo;</p>
+                </div>
+                <div class="card">
+                    <i data-lucide="mouse-pointer-click"></i>
                     <strong>Click-to-Assign Hours (fastest for filling gaps)</strong>
                     <p>If someone still needs hours, <strong>click their staff card in the sidebar</strong> (or use its <strong>Assign hours</strong> button). A window lists every active slot grouped by day: <strong>green = available</strong> (click once to assign), <strong>yellow/dashed = unavailable</strong> (blocked or teaching — shown, and clickable to assign as an override after a confirmation), and <strong>greyed = already assigned</strong>. Keep clicking to fill several hours; press <strong>Esc</strong> or the × to close. Overrides stay visible on the calendar with a <strong>⚠ conflict</strong> badge. This also works from the keyboard: Tab to a staff card, press Enter.</p>
                 </div>
@@ -423,7 +438,7 @@
                 </div>
                 <div class="card">
                     <i data-lucide="undo-2"></i>
-                    <strong>Undo &amp; Redo (50 steps)</strong>
+                    <strong>Undo &amp; Redo</strong>
                     <p>Safely revert any move, swap, assignment, or manual edit using <strong>Undo</strong>, then re-apply it with <strong>Redo</strong>. History keeps the last 50 states in memory for the session.</p>
                 </div>
                 <div class="card">
@@ -497,7 +512,7 @@
                 <div class="card">
                     <i data-lucide="save"></i>
                     <strong>Autosaved Draft (optional)</strong>
-                    <p>The start screen's <strong>Autosave</strong> checkbox (on by default) quietly saves a <em>redacted</em> copy of your work in this browser's local storage — e-mail addresses and survey notes are stripped — so a refresh or crash won't lose the session. Use <strong>Restore autosaved draft</strong> on the start screen to pick it back up, or <strong>Clear saved draft</strong> to erase it. Untick the box any time to opt out; starting a new session also clears it.</p>
+                    <p>The start screen's <strong>Autosave</strong> checkbox (on by default) quietly saves a <em>redacted</em> copy of your work in this browser's local storage — e-mail addresses, survey notes, and request notes are stripped — so a refresh or crash won't lose the session. Use <strong>Restore autosaved draft</strong> on the start screen to pick it back up, or <strong>Clear saved draft</strong> to erase it. Untick the box any time to opt out; starting a new session also clears it.</p>
                 </div>
                 <div class="card">
                     <i data-lucide="keyboard"></i>
@@ -528,22 +543,27 @@
     </div>
 
     <script>
-        if (window.lucide) lucide.createIcons();
-        function toggleTheme() {
-            const body = document.body;
-            const current = body.getAttribute('data-theme') || 'light';
-            const next = current === 'dark' ? 'light' : 'dark';
-            body.setAttribute('data-theme', next);
-            document.getElementById('theme-icon').setAttribute('data-lucide', next === 'dark' ? 'moon' : 'sun');
-            if (window.lucide) lucide.createIcons();
-        }
-
-        if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-            document.body.setAttribute('data-theme', 'dark');
+        function refreshHelpIcons() { if (window.lucide) lucide.createIcons(); }
+        function applyHelpTheme(theme) {
+            document.body.setAttribute('data-theme', theme);
+            document.documentElement.setAttribute('data-theme', theme);
             const icon = document.getElementById('theme-icon');
-            if (icon) icon.setAttribute('data-lucide', 'moon');
-            if (window.lucide) lucide.createIcons();
+            if (icon) icon.setAttribute('data-lucide', theme === 'dark' ? 'moon' : 'sun');
+            refreshHelpIcons();
         }
+        function toggleTheme() {
+            const current = document.body.getAttribute('data-theme') || 'light';
+            const next = current === 'dark' ? 'light' : 'dark';
+            applyHelpTheme(next);
+            try { localStorage.setItem('shiftHappensTheme', next); } catch (e) { /* ignore */ }
+        }
+        (function initHelpTheme() {
+            let stored = null;
+            try { stored = localStorage.getItem('shiftHappensTheme'); } catch (e) { /* ignore */ }
+            if (stored === 'dark' || stored === 'light') applyHelpTheme(stored);
+            else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) applyHelpTheme('dark');
+            else refreshHelpIcons();
+        })();
     </script>
 </body>
 

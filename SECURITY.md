@@ -11,7 +11,8 @@ Shift Happens is a **local-only** application:
   system fonts offline). The icon and CSV libraries are vendored in
   `vendor/` at pinned versions, so there is no runtime CDN dependency.
 - **Autosave** writes a *redacted* session (e-mail addresses, survey notes,
-  PUIDs, phone numbers, and the import report removed) to this browser's
+  PUIDs, phone numbers, the import report, and change-request notes removed)
+  to this browser's
   `localStorage` only. It can be turned off or cleared from the start
   screen, and starting a new session clears it. Other people who use the
   same browser profile on a shared machine could read that local copy —

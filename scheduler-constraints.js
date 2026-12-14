@@ -25,9 +25,13 @@
         const coreCourses = state.config.coreCourses || [];
         coreCourses.forEach(course => {
             const normalizedCourse = normalizeCourse(course);
-            const qualified = (state.instructors || []).filter(instructor =>
-                instructor.isMRR || normalizeCourse(instructor.course).includes(normalizedCourse) || normalizedCourse.includes(normalizeCourse(instructor.course))
-            );
+            const qualified = (state.instructors || []).filter(instructor => {
+                if (instructor.isMRR) return true;
+                const instCourse = normalizeCourse(instructor.course);
+                // '' would substring-match every course; blank means unqualified.
+                return !!instCourse && !!normalizedCourse
+                    && (instCourse.includes(normalizedCourse) || normalizedCourse.includes(instCourse));
+            });
             if (!qualified.length && allSlotIds.length) {
                 issues.push({
                     type: 'unserviceable-core-course',

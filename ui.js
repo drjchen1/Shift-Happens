@@ -173,6 +173,11 @@ function collectUIConfig() {
     return { enabledDays, selectedByDay };
 }
 
+function isValidHHMM(value) {
+    const m = /^(\d{2}):(\d{2})$/.exec(String(value || ''));
+    return !!m && Number(m[1]) <= 23 && Number(m[2]) <= 59;
+}
+
 function renderDayRow(day, enabled, selectedSlots, availableSlots) {
     const row = document.createElement('div');
     row.className = 'day-row';
@@ -235,7 +240,7 @@ function renderDayRow(day, enabled, selectedSlots, availableSlots) {
                     input.replaceWith(span);
                     return;
                 }
-                if (!/^\d{2}:\d{2}$/.test(newTime)) {
+                if (!isValidHHMM(newTime)) {
                     showToast('Please enter a valid time in HH:MM format.', 'error');
                     input.focus();
                     return;
@@ -323,7 +328,7 @@ function loadConfigToUI(override) {
 function addCustomTime(day) {
     const input = document.querySelector(`.time-add-input[data-day="${day}"]`);
     const value = String(input?.value || '').trim();
-    if (!/^\d{2}:\d{2}$/.test(value)) {
+    if (!isValidHHMM(value)) {
         showToast('Please enter a valid time in HH:MM (24-hour) format.', 'error');
         return;
     }
@@ -413,7 +418,7 @@ async function applySlotConfig() {
 
     if (!dayValues.length) {
         showToast('Please select at least one day.', 'error');
-        return;
+        return false;
     }
 
     const slotsByDay = {};
@@ -421,14 +426,23 @@ async function applySlotConfig() {
         const slots = selectedByDay[day] || [];
         if (!slots.length) {
             showToast(`Please select at least one slot for ${day}.`, 'error');
-            return;
+            return false;
         }
         slotsByDay[day] = slots;
     }
 
     const hadSchedule = window.scheduler.state.schedule && Object.keys(window.scheduler.state.schedule).length > 0;
     if (hadSchedule) {
-        if (!(await showConfirm('Changing time slots will clear the current schedule. Continue?'))) return;
+        if (!(await showConfirm('Changing time slots will clear the current schedule. Continue?'))) {
+            // Re-sync the editors with the still-applied config (and rebuild
+            // the available-slot pool from it) so a cancelled preset/reset
+            // never leaves the screen showing unapplied settings.
+            const cfg = window.scheduler.state.config;
+            DAY_ORDER.forEach(day => { activeSlotsByDay[day] = [...((cfg.slotsByDay || {})[day] || [])]; });
+            document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
+            loadConfigToUI();
+            return false;
+        }
     }
 
     window.scheduler.setScheduleConfig(dayValues, [], slotsByDay);
@@ -438,9 +452,10 @@ async function applySlotConfig() {
     } else {
         backToLanding();
     }
+    return true;
 }
 
-function applyPreset(presetType) {
+async function applyPreset(presetType) {
     document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
     const clickedBtn = document.getElementById(`preset-${presetType}`);
     if (clickedBtn) clickedBtn.classList.add('active');
@@ -481,10 +496,10 @@ function applyPreset(presetType) {
             selectedByDay: activeSlotsByDay
         });
     }
-    applySlotConfig();
+    await applySlotConfig();
 }
 
-function resetSlotConfig() {
+async function resetSlotConfig() {
     const enabledDays = new Set(['Mon', 'Tue', 'Wed', 'Thu', 'Fri']);
     const selectedByDay = JSON.parse(JSON.stringify(DEFAULT_SLOTS_BY_DAY));
 
@@ -494,10 +509,12 @@ function resetSlotConfig() {
 
     Object.keys(customSlotsByDay).forEach(k => delete customSlotsByDay[k]);
     loadConfigToUI({ enabledDays, selectedByDay });
-    applySlotConfig();
-    document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
-    const stdBtn = document.getElementById('preset-standard');
-    if (stdBtn) stdBtn.classList.add('active');
+    const applied = await applySlotConfig();
+    if (applied) {
+        document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
+        const stdBtn = document.getElementById('preset-standard');
+        if (stdBtn) stdBtn.classList.add('active');
+    }
 }
 
 loadConfigToUI();
@@ -667,6 +684,10 @@ async function resetToLanding() {
         window.scheduler.state.schedule = {};
         window.scheduler.state.history = [];
         window.scheduler.state.redoStack = [];
+        window.scheduler.state.changeRequests = [];
+        window.scheduler.state.changeLog = [];
+        window.scheduler.state.baselineSchedule = null;
+        window.scheduler.state.baselineAt = null;
         window.scheduler.state.activeAssignment = null;
         window.scheduler.state.optimizationCount = 0;
         window.scheduler.state.instructors.forEach(inst => {
@@ -801,7 +822,33 @@ async function sniffFileType(file) {
     } catch (err) {
         console.warn('Could not read file header', err);
     }
+    // Plain-text files in this upload flow are MRR-only staff lists
+    // (one name per line), kept that way by hand.
+    if (/\.txt$/i.test(file.name || '')) return 'mrr';
     return null;
+}
+
+// Read the MRR-only list file in either form: a CSV (headered rows) or a
+// plain-text list (one name per line, optional trailing hours, handled by
+// department-import's parseMrrList). Always returns headered row objects.
+async function readMrrFile(file) {
+    const Import = window.ShiftHappensImport;
+    const defaultHours = (Import && Import.DEFAULT_RULES.mrrOnlyHours) || 10;
+    if (/\.txt$/i.test(file.name || '')) {
+        const text = await file.text();
+        const firstLine = text.split(/\r?\n/, 1)[0] || '';
+        if (/name_last|hours working in mrr/i.test(firstLine)) {
+            const parsed = await new Promise(res =>
+                Papa.parse(text, { header: true, skipEmptyLines: true, complete: res }));
+            return parsed.data;
+        }
+        if (!Import || typeof Import.parseMrrList !== 'function') return [];
+        return Import.parseMrrList(text, defaultHours)
+            .map(m => ({ name_last: m.last, name_first: m.first, hours: m.hours }));
+    }
+    const parsed = await new Promise(res =>
+        Papa.parse(file, { header: true, skipEmptyLines: true, complete: res }));
+    return parsed.data;
 }
 
 function detectFileTypeByName(filename) {
@@ -831,7 +878,7 @@ async function handleFiles(fileList) {
     }
     updateFileList();
     if (unrecognized.length) {
-        showToast(`Could not recognize: ${unrecognized.join(', ')}. Expected a Qualtrics survey export, a UniTime offerings export, or an MRR list.`, 'error');
+        showToast(`Could not recognize: ${unrecognized.join(', ')}. Expected a Qualtrics survey export, a UniTime offerings export, or an MRR list (.csv or .txt).`, 'error');
     }
 }
 
@@ -890,7 +937,7 @@ if (startBtn) {
         if (isRawExport) {
             // Department path: untouched Qualtrics + UniTime exports.
             let mrrRows = [];
-            if (files.mrr) mrrRows = (await parse(files.mrr, true)).data;
+            if (files.mrr) mrrRows = await readMrrFile(files.mrr);
             const mrrFromFile = Import.parseMrrList(mrrRows, Import.DEFAULT_RULES.mrrOnlyHours);
             const mrrText = [
                 ...mrrFromFile.map(m => `${m.last}, ${m.first} ${m.hours}`),
@@ -913,11 +960,11 @@ if (startBtn) {
         }
 
         // Legacy path: hand-prepared people.csv / mrr.csv / teaching.csv.
-        const [p, m] = await Promise.all([
+        const [p, mrrRowsLegacy] = await Promise.all([
             parse(files.people[0], true),
-            files.mrr ? parse(files.mrr, true) : Promise.resolve({ data: [] })
+            files.mrr ? readMrrFile(files.mrr) : Promise.resolve([])
         ]);
-        const mrrData = m.data.length ? m.data
+        const mrrData = mrrRowsLegacy.length ? mrrRowsLegacy
             : (Import ? Import.parseMrrList(pasted, 10).map(x => ({ name_last: x.last, name_first: x.first, hours: x.hours })) : []);
         window.scheduler.processFiles(p.data, mrrData, teachingRaw.data);
       } catch (err) {
@@ -1092,7 +1139,7 @@ function renderCourseCoverageUI() {
         const isCustom = customCourses.includes(course);
 
         const borderCol = isSelected ? 'var(--primary)' : 'var(--border)';
-        const bgCol = isSelected ? 'rgba(99, 102, 241, 0.12)' : 'var(--bg)';
+        const bgCol = isSelected ? 'rgba(99, 102, 241, 0.12)' : 'var(--background)';
         const textCol = isSelected ? 'var(--primary)' : 'var(--text)';
 
         return `
@@ -1411,7 +1458,7 @@ window.scheduler.onRender = (state) => {
                     `;
                 }).join('');
                 gridHtml += `
-                    <div class="grid-cell" id="${escAttr(slotId)}" ondragover="handleDragOver(event)" ondrop="handleDrop(event)">
+                    <div class="grid-cell" id="${escAttr(slotId)}" data-slot="${escAttr(slotId)}" title="Click empty space to find staff for this slot" onclick="handleGridCellClick(event, this.dataset.slot)" ondragover="handleDragOver(event)" ondrop="handleDrop(event)">
                         ${cellHtml}
                     </div>
                 `;
@@ -1425,6 +1472,8 @@ window.scheduler.onRender = (state) => {
     refreshGaps(state);
     refreshHoursWarnings(state);
     scheduleAutosave();
+    updateRequestsBadge();
+    updateHistoryButtons();
 
     // Optimization Feedback
     if (!optimizationBannerShown && state.optimizationCount > 0) {
@@ -1469,6 +1518,13 @@ function undo() {
 
 function redo() {
     window.scheduler.redo();
+}
+
+function updateHistoryButtons() {
+    const undoBtn = document.getElementById('undo-btn');
+    if (undoBtn) undoBtn.disabled = (window.scheduler.state.history || []).length <= 1;
+    const redoBtn = document.getElementById('redo-btn');
+    if (redoBtn) redoBtn.disabled = !(window.scheduler.state.redoStack || []).length;
 }
 
 function unassignStaffFromSlot(instructorId, slotId, event) {
@@ -1705,6 +1761,952 @@ function handleGridCardKey(event) {
         event.preventDefault();
         scrollToRosterStaff(event.currentTarget.dataset.id);
     }
+}
+
+
+// --- Change requests workspace ---
+let selectedRequestId = null;
+let editingRequest = null;
+let currentPlan = null;
+let currentCandidates = [];
+let selectedCandidateIndex = 0;
+let requestsReturnFocus = null;
+
+function updateRequestsBadge() {
+    const badge = document.getElementById('requests-pending-count');
+    if (!badge) return;
+    const pending = (window.scheduler.state.changeRequests || [])
+        .filter(r => r.status === 'new' || r.status === 'reviewing').length;
+    badge.textContent = String(pending);
+    badge.hidden = pending === 0;
+}
+
+function requestParticipantNames(req) {
+    return (req.participants || []).map(id => {
+        const inst = window.scheduler.findInstructor(id);
+        return inst ? inst.name : '(missing staff)';
+    });
+}
+
+function suggestedRequestTitle(req) {
+    if (req.title && req.title.trim()) return req.title.trim();
+    const names = requestParticipantNames(req);
+    if (req.type === 'group') return `Group reshuffle: ${names.join(', ')}`;
+    if (req.type === 'cycle') return `Cycle trade: ${names.join(' → ')}`;
+    return names.length >= 2 ? `${names[0]} ↔ ${names[1]}` : 'Untitled request';
+}
+
+function openRequestsModal() {
+    requestsReturnFocus = document.activeElement;
+    const requests = window.scheduler.state.changeRequests || [];
+    if (!selectedRequestId || !requests.some(r => r.id === selectedRequestId)) {
+        const first = requests.find(r => r.status === 'new' || r.status === 'reviewing') || requests[0] || null;
+        selectedRequestId = first ? first.id : null;
+        editingRequest = first;
+    }
+    currentPlan = null;
+    currentCandidates = [];
+    renderRequestsWorkspace();
+    const modal = document.getElementById('requests-modal');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    modal.classList.remove('hidden');
+    const search = document.getElementById('requests-search');
+    if (search) search.focus();
+}
+
+function closeRequestsModal() {
+    persistDraftSilent();
+    const modal = document.getElementById('requests-modal');
+    if (modal) { modal.style.display = 'none'; modal.classList.add('hidden'); }
+    if (requestsReturnFocus && requestsReturnFocus.isConnected) requestsReturnFocus.focus();
+    requestsReturnFocus = null;
+}
+
+function initRequestsWorkspace() {
+    const search = document.getElementById('requests-search');
+    if (search) {
+        search.addEventListener('input', () => renderRequestsList());
+    }
+    const filter = document.getElementById('requests-status-filter');
+    if (filter) {
+        filter.addEventListener('change', () => renderRequestsList());
+    }
+}
+
+function filteredRequests() {
+    const queryEl = document.getElementById('requests-search');
+    const filterEl = document.getElementById('requests-status-filter');
+    const q = queryEl ? queryEl.value.trim().toLowerCase() : '';
+    const status = filterEl ? filterEl.value : 'all';
+    return (window.scheduler.state.changeRequests || []).filter(req => {
+        if (status !== 'all' && req.status !== status) return false;
+        if (!q) return true;
+        const haystack = [suggestedRequestTitle(req), req.type, req.status,
+            requestParticipantNames(req).join(' '), req.notes || '',
+            (req.entries || []).map(e => e.slotId || '').join(' '),
+            (req.desiredSlots || []).join(' ')].join(' ').toLowerCase();
+        return haystack.includes(q);
+    });
+}
+
+function renderRequestsWorkspace() {
+    updateRequestsBadge();
+    const baselineNote = document.getElementById('requests-baseline-note');
+    if (baselineNote) {
+        const at = window.scheduler.state.baselineAt;
+        baselineNote.textContent = window.scheduler.state.baselineSchedule
+            ? `Baseline set ${at ? new Date(at).toLocaleString() : ''} — “Export changes since baseline” compares against it.`
+            : 'No baseline yet — generation sets one automatically; use “Set baseline” to snapshot the current schedule.';
+    }
+    renderRequestsList();
+    renderRequestEditor();
+}
+
+function renderRequestsList() {
+    const list = document.getElementById('requests-list');
+    if (!list) return;
+    const items = filteredRequests();
+    if (!items.length) {
+        list.innerHTML = '<p class="request-empty">No requests match. Create one with “New request”, or import a CSV of requests.</p>';
+        return;
+    }
+    list.innerHTML = items.map(req => {
+        const names = requestParticipantNames(req);
+        return `<button type="button" class="request-item ${req.id === selectedRequestId ? 'selected' : ''}" data-id="${escAttr(req.id)}" onclick="selectRequest(this.dataset.id)">
+            <span class="request-item-title">${escHtml(suggestedRequestTitle(req))}</span>
+            <span class="request-chip status-${escAttr(req.status)}">${escHtml(req.status === 'reviewing' ? 'Under review' : req.status)}</span>
+            <span class="request-item-meta">${escHtml(req.type)} · ${escHtml(names.join(', '))}</span>
+            <span class="request-item-meta">${escHtml(req.createdAt ? new Date(req.createdAt).toLocaleDateString() : '')}</span>
+        </button>`;
+    }).join('');
+}
+
+function selectRequest(id) {
+    persistDraftSilent();
+    const req = (window.scheduler.state.changeRequests || []).find(r => r.id === id);
+    if (!req) return;
+    selectedRequestId = id;
+    editingRequest = req;
+    currentPlan = null;
+    currentCandidates = [];
+    renderRequestsWorkspace();
+}
+
+function invalidateRequestPlan() {
+    currentPlan = null;
+    currentCandidates = [];
+    selectedCandidateIndex = 0;
+    const area = document.getElementById('req-preview-area');
+    if (area) area.innerHTML = '';
+}
+
+function persistDraftSilent() {
+    if (!editingRequest) return;
+    syncCommonEditorFields();
+    if (editingRequest.type === 'group') {
+        syncGroupFieldsFromDOM();
+        return;
+    }
+    if (document.querySelector('.req-rotation-row')) {
+        editingRequest.entries = readRotationEntries();
+        editingRequest.participants = editingRequest.entries.map(e => e.instructorId);
+    }
+    scheduleAutosave();
+}
+
+function firstInstructorsWithAssignments(count, excludeIds = []) {
+    const excluded = new Set(excludeIds);
+    return [...window.scheduler.state.instructors]
+        .filter(inst => (inst.assignments || []).length && !excluded.has(inst.id))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, count);
+}
+
+function defaultEntriesFor(instructorIds) {
+    // Pick each person's first assignment that no earlier row already uses,
+    // so a fresh trade never starts with the same slot twice.
+    const usedSlots = new Set();
+    return (instructorIds || []).map(id => {
+        const inst = window.scheduler.findInstructor(id);
+        const mine = inst ? [...(inst.assignments || [])].sort() : [];
+        const slot = mine.find(s => !usedSlots.has(s)) || mine[0] || '';
+        if (slot) usedSlots.add(slot);
+        return { instructorId: id, slotId: slot };
+    });
+}
+
+function newChangeRequest(type = 'direct') {
+    persistDraftSilent();
+    const sch = window.scheduler;
+    let data = { type, status: 'new' };
+    if (type === 'group') {
+        const inst = firstInstructorsWithAssignments(1)[0] || sch.state.instructors[0];
+        data.participants = inst ? [inst.id] : [];
+        data.groupTargetCounts = inst ? { [inst.id]: (inst.assignments || []).length } : {};
+        data.groupCurrentSlots = inst ? [...(inst.assignments || [])] : [];
+    } else {
+        const picks = firstInstructorsWithAssignments(type === 'cycle' ? 3 : 2);
+        data.participants = picks.map(p => p.id);
+        data.entries = defaultEntriesFor(data.participants);
+    }
+    const req = sch.createChangeRequest(data);
+    req.title = suggestedRequestTitle(req);
+    const statusFilter = document.getElementById('requests-status-filter');
+    if (statusFilter) statusFilter.value = 'all';
+    selectedRequestId = req.id;
+    editingRequest = req;
+    currentPlan = null;
+    currentCandidates = [];
+    renderRequestsWorkspace();
+    scheduleAutosave();
+    const titleInput = document.getElementById('req-title');
+    if (titleInput) { titleInput.focus(); titleInput.select(); }
+}
+
+function instructorOptionsHtml(selectedId) {
+    const sorted = [...window.scheduler.state.instructors].sort((a, b) => a.name.localeCompare(b.name));
+    return sorted.map(inst =>
+        `<option value="${escAttr(inst.id)}" ${inst.id === selectedId ? 'selected' : ''}>${escHtml(inst.name)} (${escHtml(inst.course)})</option>`
+    ).join('');
+}
+
+function assignmentOptionsHtml(instructorId, selectedSlot) {
+    const inst = window.scheduler.findInstructor(instructorId);
+    if (!inst || !(inst.assignments || []).length) return '<option value="">— no assignments —</option>';
+    return [...inst.assignments].sort().map(slot =>
+        `<option value="${escAttr(slot)}" ${slot === selectedSlot ? 'selected' : ''}>${escHtml(slot)}</option>`
+    ).join('');
+}
+
+function rotationRowHtml(entry, idx, canRemove) {
+    return `<div class="req-rotation-row" data-row="${idx}">
+        <div><label class="req-field-label">Staff
+            <select class="req-select req-rot-instructor">${instructorOptionsHtml(entry.instructorId)}</select></label></div>
+        <div><label class="req-field-label">Their current slot
+            <select class="req-select req-rot-slot">${assignmentOptionsHtml(entry.instructorId, entry.slotId)}</select></label></div>
+        <button type="button" class="btn btn-ghost" data-remove-row="${idx}" aria-label="Remove row" ${canRemove ? '' : 'disabled'}><i data-lucide="x"></i></button>
+    </div>`;
+}
+
+function syncCommonEditorFields() {
+    if (!editingRequest) return;
+    const titleEl = document.getElementById('req-title');
+    const statusEl = document.getElementById('req-status');
+    const notesEl = document.getElementById('req-notes');
+    if (titleEl) editingRequest.title = titleEl.value;
+    if (statusEl) editingRequest.status = statusEl.value;
+    if (notesEl) editingRequest.notes = notesEl.value;
+}
+
+function readRotationEntries() {
+    return [...document.querySelectorAll('.req-rotation-row')].map(row => ({
+        instructorId: row.querySelector('.req-rot-instructor')?.value || '',
+        slotId: row.querySelector('.req-rot-slot')?.value || ''
+    })).filter(e => e.instructorId);
+}
+
+function parseSlotListText(text) {
+    return String(text || '').split(/[,;]+/).map(s => s.trim()).filter(Boolean);
+}
+
+function renderGroupTargets() {
+    const host = document.getElementById('req-group-targets');
+    const select = document.getElementById('req-group-participants');
+    if (!host || !editingRequest) return;
+    const ids = select
+        ? [...select.selectedOptions].map(o => o.value)
+        : (editingRequest.participants || []);
+    editingRequest.participants = ids;
+    if (!ids.length) {
+        host.innerHTML = '<p class="request-empty">Select at least one staff member above.</p>';
+        return;
+    }
+    host.innerHTML = ids.map(id => {
+        const inst = window.scheduler.findInstructor(id);
+        if (!inst) return '';
+        const target = editingRequest.groupTargetCounts && editingRequest.groupTargetCounts[id] !== undefined
+            ? editingRequest.groupTargetCounts[id] : (inst.assignments || []).length;
+        const preferred = (editingRequest.preferredSlotsByInstructor[id] || []).join(', ');
+        const avoid = (editingRequest.avoidSlotsByInstructor[id] || []).join(', ');
+        return `<div class="req-group-target-row" data-id="${escAttr(id)}">
+            <div><span class="req-field-label">${escHtml(inst.name)}</span>
+                <span class="request-item-meta">${escHtml(inst.course)} · now ${(inst.assignments || []).length}h</span></div>
+            <div><label class="req-field-label" for="req-target-${escAttr(id)}">Hours</label>
+                <input class="req-input req-target-count" id="req-target-${escAttr(id)}" type="number" min="0" step="1" value="${target}"></div>
+            <div><label class="req-field-label">Preferred slots (optional)
+                <input class="req-input req-preferred" type="text" value="${escAttr(preferred)}" placeholder="Mon 09:30, Tue 10:30"></label></div>
+            <div><label class="req-field-label">Avoid slots (optional)
+                <input class="req-input req-avoid" type="text" value="${escAttr(avoid)}" placeholder="Fri 09:30"></label></div>
+        </div>`;
+    }).join('');
+    host.querySelectorAll('.req-target-count, .req-preferred, .req-avoid').forEach(input => {
+        input.addEventListener('change', syncGroupFieldsFromDOM);
+    });
+}
+
+function syncGroupFieldsFromDOM() {
+    if (!editingRequest) return;
+    invalidateRequestPlan();
+    const select = document.getElementById('req-group-participants');
+    if (select) editingRequest.participants = [...select.selectedOptions].map(o => o.value);
+    editingRequest.groupTargetCounts = {};
+    editingRequest.preferredSlotsByInstructor = {};
+    editingRequest.avoidSlotsByInstructor = {};
+    document.querySelectorAll('.req-group-target-row').forEach(row => {
+        const id = row.dataset.id;
+        const target = Number(row.querySelector('.req-target-count')?.value);
+        editingRequest.groupTargetCounts[id] = Number.isFinite(target) ? Math.max(0, Math.trunc(target)) : 0;
+        const preferred = parseSlotListText(row.querySelector('.req-preferred')?.value || '');
+        if (preferred.length) editingRequest.preferredSlotsByInstructor[id] = preferred;
+        const avoid = parseSlotListText(row.querySelector('.req-avoid')?.value || '');
+        if (avoid.length) editingRequest.avoidSlotsByInstructor[id] = avoid;
+    });
+    const includeEl = document.getElementById('req-include-empty');
+    if (includeEl) editingRequest.includeEmpty = includeEl.checked;
+    const desiredEl = document.getElementById('req-desired-slots');
+    if (desiredEl) editingRequest.desiredSlots = parseSlotListText(desiredEl.value);
+    scheduleAutosave();
+}
+
+function changeRequestType(newType) {
+    if (!editingRequest) return;
+    syncCommonEditorFields();
+    const sch = window.scheduler;
+    if (newType === 'group') {
+        const ids = editingRequest.entries && editingRequest.entries.length
+            ? [...new Set(editingRequest.entries.map(e => e.instructorId).filter(Boolean))]
+            : [...(editingRequest.participants || [])];
+        editingRequest.participants = ids.length ? ids : (firstInstructorsWithAssignments(1)[0]?.id ? [firstInstructorsWithAssignments(1)[0].id] : []);
+        editingRequest.groupTargetCounts = {};
+        editingRequest.participants.forEach(id => {
+            const inst = sch.findInstructor(id);
+            editingRequest.groupTargetCounts[id] = inst ? (inst.assignments || []).length : 0;
+        });
+    } else {
+        let entries = (editingRequest.entries || []).filter(e => e && e.instructorId);
+        if (newType === 'direct') entries = entries.slice(0, 2);
+        const have = new Set(entries.map(e => e.instructorId));
+        const need = newType === 'cycle' ? 3 : 2;
+        if (entries.length < need) {
+            const pool = [...(editingRequest.participants || []),
+                ...firstInstructorsWithAssignments(need + 2).map(i => i.id)];
+            for (const id of pool) {
+                if (entries.length >= need) break;
+                if (!have.has(id)) { entries.push({ instructorId: id, slotId: '' }); have.add(id); }
+            }
+        }
+        if (!entries.length && editingRequest.participants && editingRequest.participants.length) {
+            entries = defaultEntriesFor(editingRequest.participants);
+        }
+        entries = entries.map(e => {
+            const inst = sch.findInstructor(e.instructorId);
+            if (inst && !(inst.assignments || []).includes(e.slotId)) {
+                e = { instructorId: e.instructorId, slotId: [...(inst.assignments || [])].sort()[0] || '' };
+            }
+            return e;
+        });
+        // Avoid duplicate default slots when the type switch filled gaps.
+        const usedSlots = new Set();
+        entries = entries.map(e => {
+            if (e.slotId && usedSlots.has(e.slotId)) {
+                const inst = sch.findInstructor(e.instructorId);
+                const replacement = inst
+                    ? [...(inst.assignments || [])].sort().find(s => !usedSlots.has(s))
+                    : null;
+                if (replacement) e = { instructorId: e.instructorId, slotId: replacement };
+            }
+            if (e.slotId) usedSlots.add(e.slotId);
+            return e;
+        });
+        editingRequest.entries = entries;
+        editingRequest.participants = entries.map(e => e.instructorId);
+    }
+    editingRequest.type = newType;
+    currentPlan = null;
+    currentCandidates = [];
+    renderRequestsWorkspace();
+    persistDraftSilent();
+}
+
+function renderRequestEditor() {
+    const host = document.getElementById('request-editor');
+    if (!host) return;
+    const sch = window.scheduler;
+    if (!editingRequest) {
+        host.innerHTML = '<p class="request-empty">No request selected. Use “New request” to start one, or import a CSV of requests.</p>';
+        return;
+    }
+    const req = editingRequest;
+    const statusOptions = [['new', 'New'], ['reviewing', 'Under review'], ['applied', 'Applied'], ['rejected', 'Rejected']]
+        .map(([value, label]) => `<option value="${value}" ${req.status === value ? 'selected' : ''}>${label}</option>`).join('');
+    const typeOptions = [['direct', 'Direct trade (2 people)'], ['cycle', 'Multi-way cycle (3+ people)'], ['group', 'Group reshuffle (auto-arrange)']]
+        .map(([value, label]) => `<option value="${value}" ${req.type === value ? 'selected' : ''}>${label}</option>`).join('');
+
+    let typeSection = '';
+    if (req.type === 'group') {
+        const selected = new Set(req.participants || []);
+        const participantsOptions = [...sch.state.instructors]
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map(inst => `<option value="${escAttr(inst.id)}" ${selected.has(inst.id) ? 'selected' : ''}>${escHtml(inst.name)} — ${escHtml(inst.course)}, ${(inst.assignments || []).length}h now</option>`)
+            .join('');
+        typeSection = `
+            <div>
+                <label class="req-field-label" for="req-group-participants">Staff in the group (multi-select)</label>
+                <p class="request-item-meta">Cmd-click (Mac) or Ctrl-click (Windows) to select several people; Shift-click selects a range.</p>
+                <select class="req-select" id="req-group-participants" multiple size="6">${participantsOptions}</select>
+            </div>
+            <label style="display:flex;gap:8px;align-items:center;font-size:0.85rem;">
+                <input type="checkbox" id="req-include-empty" ${req.includeEmpty ? 'checked' : ''}>
+                Also use empty slots in the pool
+            </label>
+            <div>
+                <label class="req-field-label" for="req-desired-slots">Wish-list pool (optional, comma-separated slots — overrides “their current slots”)</label>
+                <input class="req-input" id="req-desired-slots" type="text" value="${escAttr((req.desiredSlots || []).join(', '))}" placeholder="Tue 10:30, Wed 14:30, Fri 09:30">
+            </div>
+            <div id="req-group-targets" class="req-group-targets"></div>
+            <p class="request-item-meta">Auto-arrange keeps each person’s hours by default (edit above), respects unavailable times, and rewards actually changing slots. “Preferred” slots get a large bonus; “Avoid” slots are excluded.</p>`;
+    } else {
+        const entries = (req.entries && req.entries.length ? req.entries : defaultEntriesFor(req.participants || []));
+        const canRemove = entries.length > 2;
+        typeSection = `
+            <p class="request-item-meta">Each person receives the next person’s slot (the last wraps around to the first). For a straight pair swap, use Direct with two rows.</p>
+            <div id="req-rotation-rows">
+                ${entries.map((entry, idx) => rotationRowHtml(
+                    { instructorId: entry.instructorId, slotId: entry.slotId }, idx, canRemove)).join('')}
+            </div>
+            <div>
+                <button type="button" class="btn btn-ghost" id="req-add-row-btn"><i data-lucide="plus"></i> Add person to cycle</button>
+            </div>`;
+    }
+
+    host.innerHTML = `
+        <div class="req-row-2">
+            <div><label class="req-field-label" for="req-title">Title</label>
+                <input class="req-input" id="req-title" type="text" value="${escAttr(req.title || '')}" placeholder="${escAttr(suggestedRequestTitle(req))}"></div>
+            <div><label class="req-field-label" for="req-status">Status</label>
+                <select class="req-select" id="req-status">${statusOptions}</select></div>
+        </div>
+        <div class="req-row-2">
+            <div><label class="req-field-label" for="req-type">Type</label>
+                <select class="req-select" id="req-type">${typeOptions}</select></div>
+            <div><label class="req-field-label">&nbsp;</label>
+                <button type="button" class="btn btn-ghost" id="req-delete-btn" style="color: var(--danger);"><i data-lucide="trash-2"></i> Delete request</button></div>
+        </div>
+        ${typeSection}
+        <div><label class="req-field-label" for="req-notes">Notes (their words, decisions, follow-ups)</label>
+            <textarea class="req-textarea" id="req-notes" rows="3">${escHtml(req.notes || '')}</textarea></div>
+        <div class="req-actions">
+            <button type="button" class="btn btn-primary" id="req-preview-btn"><i data-lucide="eye"></i> Preview plan</button>
+            <span class="request-item-meta">Created ${escHtml(req.createdAt ? new Date(req.createdAt).toLocaleString() : '')}${req.resolvedAt ? ` · resolved ${escHtml(new Date(req.resolvedAt).toLocaleString())}` : ''}</span>
+        </div>
+        <div id="req-preview-area"></div>`;
+
+    // Bind editor events.
+    const titleEl = document.getElementById('req-title');
+    if (titleEl) titleEl.addEventListener('input', () => { editingRequest.title = titleEl.value; renderRequestsList(); });
+    const statusEl = document.getElementById('req-status');
+    if (statusEl) statusEl.addEventListener('change', () => {
+        editingRequest.status = statusEl.value;
+        if (statusEl.value === 'applied' || statusEl.value === 'rejected') editingRequest.resolvedAt = new Date().toISOString();
+        persistDraftSilent();
+        renderRequestsList();
+        updateRequestsBadge();
+    });
+    const notesEl = document.getElementById('req-notes');
+    if (notesEl) notesEl.addEventListener('input', () => { editingRequest.notes = notesEl.value; });
+    const typeEl = document.getElementById('req-type');
+    if (typeEl) typeEl.addEventListener('change', () => changeRequestType(typeEl.value));
+    const deleteBtn = document.getElementById('req-delete-btn');
+    if (deleteBtn) deleteBtn.addEventListener('click', deleteCurrentRequest);
+    const previewBtn = document.getElementById('req-preview-btn');
+    if (previewBtn) previewBtn.addEventListener('click', previewCurrentRequestPlan);
+
+    if (req.type === 'group') {
+        const participantsEl = document.getElementById('req-group-participants');
+        if (participantsEl) participantsEl.addEventListener('change', () => {
+            syncGroupFieldsFromDOM();
+            renderGroupTargets();
+        });
+        const includeEl = document.getElementById('req-include-empty');
+        if (includeEl) includeEl.addEventListener('change', syncGroupFieldsFromDOM);
+        const desiredEl = document.getElementById('req-desired-slots');
+        if (desiredEl) desiredEl.addEventListener('change', syncGroupFieldsFromDOM);
+        renderGroupTargets();
+    } else {
+        const rowsHost = document.getElementById('req-rotation-rows');
+        if (rowsHost) {
+            rowsHost.addEventListener('change', ev => {
+                const row = ev.target.closest('.req-rotation-row');
+                if (!row) return;
+                if (ev.target.classList.contains('req-rot-instructor')) {
+                    const slotSelect = row.querySelector('.req-rot-slot');
+                    if (slotSelect) slotSelect.innerHTML = assignmentOptionsHtml(ev.target.value, '');
+                }
+                invalidateRequestPlan();
+            });
+            rowsHost.addEventListener('click', ev => {
+                const btn = ev.target.closest('[data-remove-row]');
+                if (!btn) return;
+                btn.closest('.req-rotation-row')?.remove();
+                currentPlan = null;
+                const area = document.getElementById('req-preview-area');
+                if (area) area.innerHTML = '';
+            });
+        }
+        const addBtn = document.getElementById('req-add-row-btn');
+        if (addBtn) addBtn.addEventListener('click', () => {
+            const rows = document.querySelectorAll('.req-rotation-row');
+            const used = new Set(readRotationEntries().map(e => e.instructorId));
+            const next = firstInstructorsWithAssignments(1, [...used])[0];
+            const entry = next
+                ? { instructorId: next.id, slotId: [...(next.assignments || [])].sort()[0] || '' }
+                : { instructorId: '', slotId: '' };
+            const holder = document.getElementById('req-rotation-rows');
+            if (holder) {
+                holder.insertAdjacentHTML('beforeend', rotationRowHtml(entry, rows.length, true));
+                refreshIcons();
+            }
+        });
+    }
+    refreshIcons();
+    renderPlanPreview();
+}
+
+async function deleteCurrentRequest() {
+    if (!editingRequest) return;
+    const ok = await showConfirm(`Delete “${suggestedRequestTitle(editingRequest)}”? This cannot be undone (your schedule itself is not changed).`, 'Delete request');
+    if (!ok) return;
+    const sch = window.scheduler;
+    sch.state.changeRequests = (sch.state.changeRequests || []).filter(r => r.id !== editingRequest.id);
+    const next = (sch.state.changeRequests || []).find(r => r.status === 'new' || r.status === 'reviewing') || sch.state.changeRequests[0] || null;
+    selectedRequestId = next ? next.id : null;
+    editingRequest = next;
+    currentPlan = null;
+    currentCandidates = [];
+    scheduleAutosave();
+    renderRequestsWorkspace();
+    showToast('Request deleted.', 'success');
+}
+
+function previewCurrentRequestPlan() {
+    if (!editingRequest) return;
+    syncCommonEditorFields();
+    const sch = window.scheduler;
+    let candidates = [];
+    if (editingRequest.type === 'group') {
+        syncGroupFieldsFromDOM();
+        const result = sch.generateGroupReshuffle({
+            requestId: editingRequest.id,
+            title: editingRequest.title,
+            instructorIds: editingRequest.participants,
+            targetCounts: editingRequest.groupTargetCounts,
+            includeEmpty: editingRequest.includeEmpty,
+            desiredSlots: editingRequest.desiredSlots,
+            preferredByInstructor: editingRequest.preferredSlotsByInstructor,
+            avoidByInstructor: editingRequest.avoidSlotsByInstructor
+        });
+        candidates = result.candidates;
+        if (result.warnings && result.warnings.length && candidates.length) {
+            candidates[0].warnings = [...(result.warnings || []), ...candidates[0].warnings];
+        }
+    } else {
+        const entries = readRotationEntries();
+        editingRequest.entries = entries;
+        editingRequest.participants = entries.map(e => e.instructorId);
+        const plan = sch.buildRotationPlan({ requestId: editingRequest.id, title: editingRequest.title, entries });
+        if (plan) candidates = [plan];
+    }
+    if (!candidates.length) {
+        showToast(sch.lastPlanError || 'No feasible plan for this request.', 'error');
+        currentPlan = null;
+        renderPlanPreview();
+        return;
+    }
+    candidates.sort((a, b) => (a.quality ?? 0) - (b.quality ?? 0));
+    currentCandidates = candidates;
+    selectedCandidateIndex = 0;
+    currentPlan = candidates[0];
+    persistDraftSilent();
+    renderPlanPreview();
+}
+
+function renderPlanPreview() {
+    const host = document.getElementById('req-preview-area');
+    if (!host) return;
+    if (!currentPlan || !editingRequest) { host.innerHTML = ''; return; }
+    const sch = window.scheduler;
+    const plan = currentPlan;
+    const metrics = plan.metrics || {};
+    const candidateSelect = currentCandidates.length > 1
+        ? `<div style="margin-bottom:10px;"><label class="req-field-label" for="req-candidate-select">Candidate arrangement</label>
+           <select class="req-select" id="req-candidate-select">${currentCandidates.map((c, i) =>
+            `<option value="${i}" ${i === selectedCandidateIndex ? 'selected' : ''}>Option ${i + 1} (quality ${Math.round(c.quality ?? c.metrics?.qualityAfter ?? 0)})</option>`).join('')}</select></div>`
+        : '';
+
+    const rows = (metrics.hours || []).map(h => {
+        const inst = sch.findInstructor(h.instructorId);
+        const beforeSlots = inst ? [...(inst.assignments || [])].sort().join(', ') : '—';
+        const afterSlots = [...(plan.assignmentsByInstructor[h.instructorId] || [])].sort().join(', ') || '(none)';
+        return `<tr><td>${escHtml(h.name)}</td><td>${escHtml(beforeSlots)}</td><td>${escHtml(afterSlots)}</td><td>${h.before} → ${h.after} (req ${h.required})</td></tr>`;
+    }).join('');
+
+    const warnings = (plan.warnings || []).map(w => w.severity === 'info'
+        ? `<div class="req-note">ℹ ${escHtml(w.message)}</div>`
+        : `<div class="req-warning">⚠ ${escHtml(w.message)}</div>`).join('');
+
+    host.innerHTML = `
+        <div class="req-preview">
+            <strong>Preview — nothing changes until you apply</strong>
+            ${candidateSelect}
+            <p class="request-item-meta" style="margin-top:8px;">
+                Assignment quality ${Math.round(metrics.qualityBefore ?? 0)} → ${Math.round(metrics.qualityAfter ?? 0)}
+                (${(metrics.qualityDelta ?? 0) <= 0 ? 'improves' : 'worsens'} by ${Math.abs(Math.round(metrics.qualityDelta ?? 0))}) ·
+                Coverage gaps ${metrics.coverageGapsBefore ?? '?'} → ${metrics.coverageGapsAfter ?? '?'} ·
+                Unavailable overrides: ${(metrics.conflicts || []).length}
+                ${plan.shortfall && plan.shortfall.length ? `<br>Shortfall: ${escHtml(plan.shortfall.join('; '))}` : ''}
+            </p>
+            <table class="req-preview-table">
+                <thead><tr><th>Staff</th><th>Before</th><th>After</th><th>Hours</th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+            ${warnings}
+            <div class="req-actions" style="margin-top:12px;">
+                <button type="button" class="btn btn-primary" id="req-apply-btn"><i data-lucide="check"></i> Apply plan</button>
+                <button type="button" class="btn btn-ghost" id="req-discard-btn">Discard preview</button>
+            </div>
+        </div>`;
+
+    const candidateEl = document.getElementById('req-candidate-select');
+    if (candidateEl) candidateEl.addEventListener('change', () => {
+        selectedCandidateIndex = Number(candidateEl.value) || 0;
+        currentPlan = currentCandidates[selectedCandidateIndex];
+        renderPlanPreview();
+    });
+    const applyBtn = document.getElementById('req-apply-btn');
+    if (applyBtn) applyBtn.addEventListener('click', applyCurrentPlan);
+    const discardBtn = document.getElementById('req-discard-btn');
+    if (discardBtn) discardBtn.addEventListener('click', () => {
+        currentPlan = null;
+        currentCandidates = [];
+        renderPlanPreview();
+    });
+    refreshIcons();
+}
+
+async function applyCurrentPlan() {
+    if (!currentPlan || !editingRequest) return;
+    const sch = window.scheduler;
+    const conflicts = (currentPlan.metrics && currentPlan.metrics.conflicts) || [];
+    if (conflicts.length) {
+        const list = conflicts.map(c => `${c.name} @ ${c.slotId}`).join('; ');
+        const ok = await showConfirm(
+            `This plan assigns ${conflicts.length} unavailable slot(s): ${list}. Apply anyway as overrides?`,
+            'Unavailable overrides');
+        if (!ok) return;
+    }
+    if (!sch.applyAssignmentPlan(currentPlan, { allowUnavailable: conflicts.length > 0 })) {
+        showToast(sch.lastPlanError || 'This plan could not be applied.', 'error');
+        return;
+    }
+    editingRequest.status = 'applied';
+    editingRequest.resolvedAt = new Date().toISOString();
+    if (!editingRequest.title.trim()) editingRequest.title = suggestedRequestTitle(editingRequest);
+    currentPlan = null;
+    currentCandidates = [];
+    scheduleAutosave();
+    renderRequestsWorkspace();
+    showToast(`Applied: ${suggestedRequestTitle(editingRequest)}`, 'success');
+}
+
+function downloadTextFile(filename, text, type = 'text/plain;charset=utf-8;') {
+    const blob = new Blob([text], { type });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+}
+
+function csvCell(value) {
+    return `"${String(value == null ? '' : value).replace(/"/g, '""')}"`;
+}
+
+function exportRequestsCSV() {
+    const sch = window.scheduler;
+    const requests = sch.state.changeRequests || [];
+    if (!requests.length) { showToast('There are no requests to export yet.', 'warning'); return; }
+    const header = ['ID', 'Title', 'Type', 'Status', 'Participants', 'CurrentSlots', 'DesiredSlots',
+        'IncludeEmpty', 'TargetCounts', 'Notes', 'CreatedAt', 'ResolvedAt'];
+    const rows = requests.map(req => {
+        const currentSlots = req.type === 'group'
+            ? (req.groupCurrentSlots && req.groupCurrentSlots.length
+                ? [...req.groupCurrentSlots]
+                : (req.participants || []).flatMap(id => {
+                    const inst = sch.findInstructor(id);
+                    return inst ? [...(inst.assignments || [])] : [];
+                })).join(';')
+            : (req.entries || []).map(e => e.slotId || '').join(';');
+        const desiredSlots = (req.desiredSlots || []).join(';')
+            || (req.type === 'group' ? '' : (req.entries || []).map(e => e.slotId || '').join(';'));
+        return [
+            req.id, suggestedRequestTitle(req), req.type, req.status,
+            requestParticipantNames(req).join(';'), currentSlots, desiredSlots,
+            req.includeEmpty ? 'yes' : 'no',
+            req.type === 'group' ? JSON.stringify(req.groupTargetCounts || {}) : '',
+            req.notes || '', req.createdAt || '', req.resolvedAt || ''
+        ];
+    });
+    const text = [header, ...rows].map(row => row.map(csvCell).join(',')).join('\n');
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(`change_requests_${stamp}.csv`, text, 'text/csv;charset=utf-8;');
+    showToast(`Exported ${requests.length} request(s).`, 'success');
+}
+
+function handleRequestsImport(inputEl) {
+    const file = inputEl && inputEl.files && inputEl.files[0];
+    if (inputEl) inputEl.value = '';
+    if (!file) return;
+    const sch = window.scheduler;
+    const rowValue = (row, names) => {
+        const keys = row ? Object.keys(row) : [];
+        const normalized = keys.map(k => k.toLowerCase().replace(/[^a-z]/g, ''));
+        for (const name of names) {
+            const idx = normalized.indexOf(name);
+            if (idx !== -1) return String(row[keys[idx]] ?? '').trim();
+        }
+        for (const name of names) {
+            const idx = normalized.findIndex(k => k.includes(name));
+            if (idx !== -1) return String(row[keys[idx]] ?? '').trim();
+        }
+        return '';
+    };
+    const resolveParticipant = token => {
+        const wanted = token.trim();
+        if (!wanted) return null;
+        return (sch.state.instructors || []).find(inst =>
+            inst.id === wanted || String(inst.name || '').toLowerCase() === wanted.toLowerCase());
+    };
+
+    Papa.parse(file, {
+        header: true,
+        skipEmptyLines: true,
+        complete: results => {
+            let imported = 0;
+            let skipped = 0;
+            (results.data || []).forEach(row => {
+                if (!row || Object.values(row).every(v => String(v ?? '').trim() === '')) return;
+                const participantTokens = rowValue(row, ['participants', 'instructors', 'requesters', 'requester', 'staff'])
+                    .split(';').map(s => s.trim()).filter(Boolean);
+                const participants = [];
+                let unknown = false;
+                participantTokens.forEach(token => {
+                    const inst = resolveParticipant(token);
+                    if (inst) { if (!participants.includes(inst.id)) participants.push(inst.id); }
+                    else unknown = true;
+                });
+                const typeRaw = rowValue(row, ['type', 'requesttype']).toLowerCase();
+                const type = typeRaw.includes('group') || typeRaw.includes('reshuffle') ? 'group'
+                    : typeRaw.includes('cycle') ? 'cycle'
+                    : typeRaw.includes('direct') || typeRaw.includes('pair') || typeRaw.includes('trade') || typeRaw.includes('swap') ? 'direct'
+                    : 'direct';
+                if (unknown || !participants.length || (type !== 'group' && participants.length < 2)) {
+                    skipped++;
+                    return;
+                }
+                const currentSlots = rowValue(row, ['currentslots', 'fromslots', 'assignments', 'slots'])
+                    .split(';').map(s => s.trim()).filter(Boolean);
+                const desiredSlots = rowValue(row, ['desiredslots', 'toslots', 'wantedslots', 'preferredslots'])
+                    .split(';').map(s => s.trim()).filter(Boolean);
+                const includeEmpty = /^(yes|true|1)$/i.test(rowValue(row, ['includeempty', 'includeemptyslots']));
+                const statusRaw = rowValue(row, ['status']).toLowerCase();
+                const status = ['applied', 'rejected', 'reviewing', 'new'].includes(statusRaw) ? statusRaw : 'new';
+                const targetCounts = {};
+                if (type === 'group') {
+                    participants.forEach(id => {
+                        const inst = sch.findInstructor(id);
+                        targetCounts[id] = inst ? (inst.assignments || []).length : 0;
+                    });
+                }
+                const req = sch.createChangeRequest({
+                    groupCurrentSlots: type === 'group'
+                        ? participants.flatMap(id => {
+                            const inst = sch.findInstructor(id);
+                            return inst ? [...(inst.assignments || [])] : [];
+                        }) : [],
+                    title: rowValue(row, ['title', 'subject']),
+                    type, status,
+                    participants,
+                    entries: type === 'group' ? [] : participants.map((id, i) => ({
+                        instructorId: id, slotId: currentSlots[i] || ''
+                    })),
+                    groupTargetCounts: targetCounts,
+                    includeEmpty,
+                    desiredSlots,
+                    notes: rowValue(row, ['notes', 'note', 'reason', 'details'])
+                });
+                if (!req.title) req.title = suggestedRequestTitle(req);
+                imported++;
+            });
+            if (imported) {
+                const firstImported = sch.state.changeRequests[sch.state.changeRequests.length - imported];
+                if (firstImported) { selectedRequestId = firstImported.id; editingRequest = firstImported; }
+                currentPlan = null;
+                currentCandidates = [];
+            }
+            scheduleAutosave();
+            renderRequestsWorkspace();
+            showToast(`Imported ${imported} request(s)${skipped ? `; skipped ${skipped} row(s) with unknown staff or too few participants` : ''}.`,
+                imported ? 'success' : 'warning');
+        },
+        error: err => showToast(`Could not read that CSV: ${err.message}`, 'error')
+    });
+}
+
+function setBaselineFromUI() {
+    const sch = window.scheduler;
+    if (!sch.state.schedule || !Object.keys(sch.state.schedule).length) {
+        showToast('Generate a schedule first, then set it as the baseline.', 'warning');
+        return;
+    }
+    sch.setBaselineSchedule();
+    scheduleAutosave();
+    renderRequestsWorkspace();
+    showToast('Baseline updated to the current schedule.', 'success');
+}
+
+function exportBaselineDiff() {
+    const sch = window.scheduler;
+    if (!sch.state.baselineSchedule) {
+        showToast('No baseline set yet. Generate a schedule (sets one automatically) or use “Set baseline”.', 'warning');
+        return;
+    }
+    const diff = sch.diffSchedules(sch.state.baselineSchedule, sch.state.schedule);
+    const lines = [
+        'Shift Happens — schedule changes since baseline',
+        `Generated: ${new Date().toLocaleString()}`,
+        `Baseline set: ${sch.state.baselineAt ? new Date(sch.state.baselineAt).toLocaleString() : '(unknown)'}`,
+        '',
+        `Summary: ${diff.moved.length} moved, ${diff.added.length} added, ${diff.removed.length} removed`,
+        ''
+    ];
+    if (diff.moved.length) {
+        lines.push('Moved:');
+        diff.moved.forEach(m => lines.push(`- ${m.name}: ${m.fromSlotId} -> ${m.toSlotId}`));
+        lines.push('');
+    }
+    if (diff.added.length) {
+        lines.push('Added:');
+        diff.added.forEach(a => lines.push(`- ${a.name} (${a.course}): ${a.slotId}`));
+        lines.push('');
+    }
+    if (diff.removed.length) {
+        lines.push('Removed:');
+        diff.removed.forEach(r => lines.push(`- ${r.name} (${r.course}): ${r.slotId}`));
+        lines.push('');
+    }
+    if (!diff.moved.length && !diff.added.length && !diff.removed.length) {
+        lines.push('No changes since the baseline.');
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(`schedule_changes_${stamp}.txt`, lines.join('\n'));
+    showToast('Exported changes since baseline.', 'success');
+}
+
+// --- Fill-this-slot finder ---
+let fillReturnFocus = null;
+
+function handleGridCellClick(event, slotId) {
+    if (Date.now() - lastDragEndAt < 250) return;
+    if (event.target.closest('.staff-card')) return;
+    openFillSlotModal(slotId);
+}
+
+function openFillSlotModal(slotId) {
+    const data = window.scheduler.getFillCandidates(slotId);
+    if (!data) { showToast('That slot is not active in the current schedule.', 'error'); return; }
+    fillReturnFocus = document.activeElement;
+    renderFillModal(data);
+    const modal = document.getElementById('fill-modal');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    modal.classList.remove('hidden');
+    const closeBtn = modal.querySelector('.modal-close');
+    if (closeBtn) closeBtn.focus();
+}
+
+function renderFillModal(data) {
+    if (!data) return;
+    const titleEl = document.getElementById('fill-modal-title');
+    const summaryEl = document.getElementById('fill-modal-summary');
+    const listEl = document.getElementById('fill-candidate-list');
+    if (!listEl) return;
+    const available = data.candidates.filter(c => !c.unavailable).length;
+    if (titleEl) titleEl.textContent = `Fill ${data.slotId}`;
+    if (summaryEl) {
+        summaryEl.textContent = `${data.occupantCount} assigned · ${available} available · ${data.candidates.length - available} unavailable (override)`;
+    }
+    listEl.innerHTML = '';
+    if (!data.candidates.length) {
+        const empty = document.createElement('p');
+        empty.className = 'request-empty';
+        empty.textContent = 'Everyone is already assigned to this slot.';
+        listEl.appendChild(empty);
+        return;
+    }
+    data.candidates.forEach(candidate => {
+        const row = document.createElement('div');
+        row.className = 'fill-candidate-row' + (candidate.unavailable ? ' is-unavailable' : '');
+        const main = document.createElement('div');
+        main.className = 'fill-candidate-main';
+        const nameLine = document.createElement('div');
+        const nameStrong = document.createElement('strong');
+        nameStrong.textContent = candidate.name;
+        nameLine.appendChild(nameStrong);
+        const meta = document.createElement('div');
+        meta.className = 'fill-candidate-meta';
+        meta.textContent = `${candidate.course} · ${candidate.assigned}/${candidate.required}h`
+            + `${candidate.remaining > 0 ? ` · needs ${candidate.remaining}h` : ''}`
+            + ` · B2B: ${candidate.pref}`
+            + `${candidate.unavailable ? ' · unavailable at this time' : ''}`;
+        main.append(nameLine, meta);
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn ' + (candidate.unavailable ? 'btn-ghost' : 'btn-primary');
+        btn.textContent = candidate.unavailable ? 'Override + assign' : 'Assign';
+        btn.setAttribute('aria-label', candidate.unavailable
+            ? `Assign ${candidate.name} to ${data.slotId} as an unavailable override`
+            : `Assign ${candidate.name} to ${data.slotId}`);
+        btn.addEventListener('click', async () => {
+            if (candidate.unavailable) {
+                const ok = await showConfirm(
+                    `${candidate.name} is unavailable at ${data.slotId}. Assign anyway as an override?`,
+                    'Unavailable time');
+                if (!ok) return;
+            }
+            const done = window.scheduler.assignStaffToSlot(candidate.instructorId, data.slotId,
+                { allowUnavailable: candidate.unavailable });
+            if (done) {
+                showToast(`Assigned ${candidate.name} to ${data.slotId}.`, 'success');
+                renderFillModal(window.scheduler.getFillCandidates(data.slotId));
+            } else {
+                showToast('That assignment could not be made.', 'error');
+            }
+        });
+        row.append(main, btn);
+        listEl.appendChild(row);
+    });
+}
+
+function closeFillModal() {
+    const modal = document.getElementById('fill-modal');
+    if (modal) { modal.style.display = 'none'; modal.classList.add('hidden'); }
+    if (fillReturnFocus && fillReturnFocus.isConnected) fillReturnFocus.focus();
+    fillReturnFocus = null;
 }
 
 // --- Manual Swap Logic ---
@@ -2335,7 +3337,7 @@ function scheduleAutosave() {
 function saveAutosaveDraft() {
     try {
         const state = window.scheduler.state;
-        if (!state.instructors || !state.instructors.length) return;
+        if (!state.instructors || !state.instructors.length) { storageRemove(AUTOSAVE_KEY); refreshAutosaveRestoreUI(); return; }
         const text = window.scheduler.exportSessionJSON({ redactPrivate: true, autosave: true });
         if (storageSet(AUTOSAVE_KEY, text)) refreshAutosaveRestoreUI();
     } catch (e) { /* storage may be unavailable (private mode, file://) */ }
@@ -2471,11 +3473,19 @@ function initKeyboardSupport() {
 
         if (ev.key === 'Escape') {
             if (isVisible(confirmModal)) { closeChoiceDialog(false); return; }
+            const requestsModal = document.getElementById('requests-modal');
+            const fillModal = document.getElementById('fill-modal');
+            if (isVisible(requestsModal)) { closeRequestsModal(); return; }
+            if (isVisible(fillModal)) { closeFillModal(); return; }
             if (isVisible(assignModal)) { closeAssignModal(); return; }
             if (isVisible(swapModal)) { closeSwapModal(); }
             return;
         }
+        const requestsModal = document.getElementById('requests-modal');
+        const fillModal = document.getElementById('fill-modal');
         if (isVisible(confirmModal)) trapDialogTab(ev, confirmModal);
+        else if (isVisible(requestsModal)) trapDialogTab(ev, requestsModal);
+        else if (isVisible(fillModal)) trapDialogTab(ev, fillModal);
         else if (isVisible(assignModal)) trapDialogTab(ev, assignModal);
         else if (isVisible(swapModal)) trapDialogTab(ev, swapModal);
     });
@@ -2485,6 +3495,7 @@ initTheme();
 initDepartmentRulesUI();
 initRosterSearch();
 initKeyboardSupport();
+initRequestsWorkspace();
 refreshAutosaveRestoreUI();
 
 // Initialize application in landing stage with sidebar hidden

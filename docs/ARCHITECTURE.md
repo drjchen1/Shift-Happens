@@ -29,9 +29,9 @@ step; each file works in the browser and (where pure) in Node tests.
 | 1 | `vendor/lucide.min.js`, `vendor/papaparse.min.js` | Pinned icon + CSV libraries, vendored so the app runs offline. See `vendor/README.md`. |
 | 2 | `scheduler-constraints.js` | Pure feasibility analysis → `window.ShiftHappensConstraints.analyze(state, getSlotsForDay, normalizeCourse)`. |
 | 3 | `department-import.js` | Pure importer for raw Qualtrics + UniTime + MRR-list exports → `window.ShiftHappensImport` (also `module.exports` for tests). Owns the shared Levenshtein implementation. |
-| 4 | `app.js` | `ShiftHappensScheduler` (`window.scheduler`): state, scoring, greedy assignment, MRR coverage, swap + relocation improvement, undo/redo snapshots, all import paths, session (de)serialization + validation, placement API for the popup. |
+| 4 | `app.js` | `ShiftHappensScheduler` (`window.scheduler`): state, scoring, greedy assignment, MRR coverage, swap + relocation improvement, undo/redo snapshots, all import paths, session (de)serialization + validation, placement API for the popup, change-request plans + group reshuffle solver, baseline/diff. |
 | 5 | `scheduler-ui.js` | Small shared renderers: feasibility alerts and the department import summary (`window.ShiftHappensUI`). |
-| 6 | `ui.js` | Everything DOM: stage navigation, slot/priority editors, preview roster, grid + sidebar rendering, drag & drop, swap and assign modals, toasts/choice dialogs, roster filter, autosave, theme, sample loading, rules-editor wiring. Publishes the global handler functions referenced by inline `on*` attributes. |
+| 6 | `ui.js` | Everything DOM: stage navigation, slot/priority editors, preview roster, grid + sidebar rendering, drag & drop, swap/assign/fill modals, change-requests workspace, toasts/choice dialogs, roster filter, autosave, theme, sample loading, rules-editor wiring. Publishes the global handler functions referenced by inline `on*` attributes. |
 
 `Shift_Happens_Help.html` is a standalone handbook page (its own small inline
 script); keep its vendored Lucide reference in sync with the main page.
@@ -56,7 +56,13 @@ state = {
   config: { days, slots, slotsByDay, potentialCore, customCoreCourses,
             selectedCoreCourses, coreCourses, weights{preset, backToBack,
             staffingBalance, courseDiversity, coreCoverage}, halfHourCourses },
-  importReport, lastImportError, lastImportIssues, feasibilityReport
+  importReport, lastImportError, lastImportIssues, feasibilityReport,
+  changeRequests: [ { id, title, type: direct|cycle|group, status,
+                      participants, entries, groupTargetCounts,
+                      preferredSlotsByInstructor, avoidSlotsByInstructor,
+                      includeEmpty, desiredSlots, notes, createdAt, resolvedAt } ],
+  changeLog: [ { timestamp, requestId, title, kind, changes[], overrideSlots[] } ],
+  baselineSchedule, baselineAt        // snapshot the diff export compares against
 }
 ```
 
@@ -72,16 +78,22 @@ responsible for keeping both in sync; `syncInstructorCounts()` rewrites the
 cached `assigned` counter from `assignments.length` after bulk operations and
 imports, and the score/alert UI reads `assignments.length` directly.
 Schedule entries carry `instructorId` so duplicate display names stay
-distinct; legacy entries without IDs are upgraded only when the name is
-unambiguous (`hydrateLegacyScheduleEntries`).
+distinct; legacy entries without IDs are upgraded when the name is
+unambiguous, or — for duplicate names — when course + held-slot + MRR
+signals pick a unique instructor (`hydrateLegacyScheduleEntries`);
+name-only matching refuses ambiguous duplicates so removals can't
+delete the wrong person's entry.
 
 **Undo/redo.** `saveHistory()` pushes a deep snapshot *before* a mutation and
 clears the redo stack. `undo()` pushes a snapshot of the live state onto the
 redo stack, pops history, and restores; `redo()` is the mirror image. Both
 cap history at 50 snapshots. Note the historical quirk this preserves: the
 top of `history` is the state *before* the last action (the initial
-post-generation snapshot is saved at the end of `runScheduler`), which is why
-`undo()` compares against `history.length <= 1`.
+post-generation snapshot is saved at the end of `runScheduler`); `undo()`
+restores the popped pre-action snapshot and stops at
+`history.length <= 1` (that baseline). Snapshots also carry
+`changeRequests`/`changeLog`, so undoing an applied plan reverts its
+request status and log entry too.
 
 ## Data flow: three ways in
 
@@ -95,8 +107,10 @@ post-generation snapshot is saved at the end of `runScheduler`), which is why
    Qualtrics exports (both known layouts; repeat submissions merged by
    PUID/e-mail/name, latest wins, all name variants kept as aliases) +
    UniTime offerings (not-offered sections skipped, co-taught cells split,
-   every overlapped hourly slot blocked) + MRR-only list (CSV rows or pasted
-   names) → `buildRoster({surveys, offerings, mrr, rules})` → instructors +
+   every overlapped hourly slot blocked) + MRR-only list (CSV rows, pasted
+   names, or a plain-text `.txt` file — `readMrrFile` in `ui.js` normalizes
+   all three; unknown-content `.txt` files sniff as the MRR list) →
+   `buildRoster({surveys, offerings, mrr, rules})` → instructors +
    a structured `report` rendered by `scheduler-ui.js`. Matching is
    deliberately conservative (`nameScore`): a shared surname with a
    disagreeing first name is *not* a match — the person is flagged instead
@@ -185,6 +199,48 @@ the right cell.
 - Roster drags reuse the same method (`handleDrop` detects sidebar-sourced
   drags via the absence of `data-slot` and adds instead of moving/swapping).
 
+## Change requests & assignment plans
+
+Instructor change requests live in `state.changeRequests` and are edited in
+the Requests workspace (`ui.js`): an inbox with statuses (new / reviewing /
+applied / rejected), search/filter, and a type-specific editor.
+
+- **Direct & cycle trades** are built by `buildRotationPlan` (ordered
+  `{instructorId, slotId}` entries; each person receives the next slot).
+  Validation rejects duplicate people/slots and slots the person doesn't
+  currently hold. Only the listed slots exchange — every other assignment
+  the participants hold is preserved — and a warning (not a block) is added
+  when a receiving instructor and the slot's current holder share no assigned
+  course (courses are compared per `/`-separated token); when exactly one
+  side is MRR staff that becomes an info note instead — their covered course
+  is dynamic per slot, so crossing courses is expected. Unavailable target
+  slots likewise warn and require an explicit override at apply time.
+- **Group reshuffles** are solved by `generateGroupReshuffle`: the pool is
+  the participants' current slots (or an explicit wish-list, optionally
+  plus empty slots from `includeEmpty`), target counts default to current
+  hours, unavailable/avoid slots are hard exclusions, preferred slots get a
+  large bonus, and actually changing slot gets a modest bonus so a
+  "reshuffle" never returns the identity arrangement on ties. Candidates
+  come from three deterministic greedy orderings plus pairwise-swap/move
+  improvement, scored by the shared `scorePlacement`; state is never
+  mutated during solving.
+- Every plan is summarized by `summarizeAssignmentPlan` (per-person
+  before/after hours, coverage gaps before/after on a cloned schedule,
+  unavailable conflicts, assignment-quality delta) and applied by
+  `applyAssignmentPlan`: full validation first, one history snapshot, then
+  only the affected instructors are rewritten — all-or-nothing, one Undo.
+  Applied plans append to `state.changeLog`. Plans survive in session JSON
+  (older sessions default to empty); the autosave blanks request notes.
+
+Additional helpers: **CSV import/export** of requests (`ui.js`, participants
+resolved by exact name/ID, unknown staff rows skipped and counted),
+`getFillCandidates(slotId)` powering the click-an-empty-slot finder
+(available staff ranked by `scorePlacement`, unavailable staff last behind
+an override), and `setBaselineSchedule`/`diffSchedules` (snapshotted at
+generation and on session import) powering the “changes since baseline”
+text export. Manual drag/swap/assign edits are *not* individually logged;
+the baseline diff is what captures them.
+
 ## Rendering & dialogs
 
 `app.js` knows nothing about the DOM except Full-View animation hooks; it
@@ -269,21 +325,29 @@ in `app.js`) are included.
 - `npm test` — Node's built-in runner, zero dependencies, Node 20+.
   `tests/scheduler.smoke.test.js` loads `app.js` in a `vm` context with a
   minimal DOM stub (mirroring browser load order) and covers: conflict
-  freedom, duplicate-name safety, feasibility (including uncoverable
-  slots), move/swap/remove + undo/redo sync, placement options and
-  overrides, relocation, session validation/redaction round-trips,
+  freedom, duplicate-name safety (including legacy duplicate-name session
+  disambiguation), blank-course coverage rejection, feasibility (including
+  uncoverable slots), move/swap/remove + one-step-at-a-time undo/redo,
+  placement options and overrides, change-request plans (rotation
+  validation, atomic apply with status/log revert on undo, group reshuffle,
+  fill-slot ranking, baseline diff, session round-trip of
+  requests/log/baseline), relocation, session validation/redaction,
   single-file row reporting, fuzzy matching, MRR/custom-course coverage,
   weights/presets, and print/UI structure invariants.
   `tests/department-import.test.js` uses synthetic Qualtrics/UniTime
-  fixtures to cover both survey layouts, dedupe, alias matching, hour
-  rules, and skip heuristics.
+  fixtures to cover both survey layouts, dedupe (including same-name
+  distinct respondents), alias matching, hour rules, coordinator heuristics
+  (distinct partners), and skip heuristics.
 - `npm run test:e2e` — optional real-browser smoke test
   (`tests/e2e/smoke.mjs`, puppeteer-core + a locally installed Chrome; no
   browser download). It serves the repo, loads the sample, generates,
-  opens the assign popup, assigns against an available slot, closes with
-  Esc, exercises undo/redo and the roster filter, and fails on any page
-  error. This is the coverage for the DOM-heavy paths that unit tests
-  stub out.
+  opens the assign popup, assigns against an available slot (including an
+  unavailable override), closes with Esc, exercises undo/redo and the
+  roster filter, runs the change-requests flow (create → preview → stale
+  preview invalidation on edit → apply), the fill-slot finder, baseline
+  set/diff, `.txt` MRR-list upload, and autosave clearing, and fails on
+  any page error. This is the coverage for the DOM-heavy paths that unit
+  tests stub out.
 - CI (`.github/workflows/test.yml`) runs `npm test` on push/PR.
 
 Known gaps: no visual-regression or print-PDF tests (print CSS is guarded
@@ -313,10 +377,12 @@ is a smoke test rather than a full user-journey suite.
   solve the full assignment problem (e.g. Hall-type bottlenecks across
   instructors competing for the same few slots are caught only indirectly).
 - Drag & drop is the only grid-editing gesture (touch devices get the
-  click-to-assign popup and swap modal instead — consider improving the
-  roster popup for touch explicitly).
+  click-to-assign popup, fill-slot finder, and swap modal instead).
+- Group reshuffle is a greedy + local-search solver over the chosen pool,
+  not an exact optimizer; very large groups get a good arrangement, not a
+  proven-optimal one.
 - No redo *history list* UI, no roster sorting options beyond name, no
-  multi-schedule comparison.
+  multi-schedule scenarios (the baseline diff is the lightweight answer).
 - Inline `on*` handlers remain (by design for `file://` simplicity); a CSP
   would require replacing them with delegated listeners.
 - The vendor libraries and Google Fonts are the only external-adjacent

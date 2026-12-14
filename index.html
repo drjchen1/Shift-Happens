@@ -278,11 +278,11 @@
                             <i data-lucide="sun" id="theme-icon"></i>
                         </button>
                         <div class="nav-divider"></div>
-                        <button class="btn btn-ghost" onclick="undo()" title="Undo Last Action" aria-label="Undo Last Action">
+                        <button class="btn btn-ghost" id="undo-btn" onclick="undo()" title="Undo Last Action" aria-label="Undo Last Action">
                             <i data-lucide="undo-2"></i>
                             <span class="btn-text">Undo</span>
                         </button>
-                        <button class="btn btn-ghost" onclick="redo()" title="Redo Last Undone Action" aria-label="Redo Last Undone Action">
+                        <button class="btn btn-ghost" id="redo-btn" onclick="redo()" title="Redo Last Undone Action" aria-label="Redo Last Undone Action">
                             <i data-lucide="redo-2"></i>
                             <span class="btn-text">Redo</span>
                         </button>
@@ -308,6 +308,11 @@
 
                     <!-- Right: Actions & Exports -->
                     <div class="nav-group nav-right">
+                        <button class="btn btn-ghost" onclick="openRequestsModal()" title="Change requests" aria-label="Open change requests">
+                            <i data-lucide="inbox"></i>
+                            <span class="btn-text">Requests</span>
+                            <span id="requests-pending-count" class="req-badge" hidden>0</span>
+                        </button>
                         <button class="btn btn-ghost" onclick="openSwapModal()" title="Swap Two Staff Assignments">
                             <i data-lucide="arrow-left-right"></i>
                             <span class="btn-text">Swap</span>
@@ -532,13 +537,13 @@
                                 style="width: 48px; height: 48px; color: var(--primary); margin-bottom: 16px;"></i>
                             <p style="font-weight: 600;">Click or drag the files exactly as downloaded</p>
                             <p style="font-size: 0.875rem; color: var(--text-muted); margin-top: 8px;">
-                                Qualtrics survey export(s) &middot; UniTime offerings export &middot; special MRR TA list (optional)
+                                Qualtrics survey export(s) &middot; UniTime offerings export &middot; special MRR TA list (.csv or .txt, optional)
                             </p>
                             <p style="font-size: 0.75rem; color: var(--text-muted); margin-top: 4px;">
                                 Files are recognized by their contents, so names don't matter. In the fall, add both surveys
                                 (continuing TAs and TA screening). The older people.csv / teaching.csv / mrr.csv files still work.
                             </p>
-                            <input type="file" id="file-input" multiple accept=".csv" style="display: none;">
+                            <input type="file" id="file-input" multiple accept=".csv,.txt" style="display: none;">
                         </div>
                         <div id="file-list" style="margin-top: 24px; display: flex; flex-direction: column; gap: 8px;">
                         </div>
@@ -671,7 +676,7 @@
                             </div>
                             <div style="display: flex; gap: 8px; align-items: center;">
                                 <input type="text" id="new-course-input" aria-label="Custom course code to add" placeholder="Add custom course (e.g. MA 15300, STAT 30100)"
-                                    style="padding: 6px 12px; font-size: 0.85rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); flex: 1;"
+                                    style="padding: 6px 12px; font-size: 0.85rem; border: 1px solid var(--border); border-radius: 6px; background: var(--background); color: var(--text); flex: 1;"
                                     onkeydown="if (event.key === 'Enter') { event.preventDefault(); addCustomCourseUI(); }">
                                 <button class="btn btn-primary" style="padding: 6px 12px; font-size: 0.85rem;" onclick="addCustomCourseUI()">
                                     <i data-lucide="plus" style="width: 14px; height: 14px;"></i>
@@ -782,6 +787,53 @@
                         </p>
                         <div id="assign-slot-list" class="assign-slot-list"></div>
                         <p id="assign-modal-note" class="assign-note"></p>
+                    </div>
+                </div>
+
+                <!-- Fill-this-slot finder -->
+                <div id="fill-modal" class="hidden modal-overlay" role="dialog" aria-modal="true" aria-labelledby="fill-modal-title" style="display: none;">
+                    <div class="glass-card animate-fade-in modal-card fill-modal-card">
+                        <button class="btn btn-ghost modal-close" type="button" onclick="closeFillModal()" aria-label="Close fill slot dialog">
+                            <i data-lucide="x"></i>
+                        </button>
+                        <h2 id="fill-modal-title">Fill slot</h2>
+                        <p id="fill-modal-summary" class="assign-summary"></p>
+                        <div id="fill-candidate-list" class="fill-candidate-list"></div>
+                        <p class="assign-note">Ranked by schedule fit (coverage, balance, course variety, back-to-back preference) and remaining hours. Unavailable staff are listed last and need an override to assign.</p>
+                    </div>
+                </div>
+
+                <!-- Change requests workspace -->
+                <div id="requests-modal" class="hidden modal-overlay" role="dialog" aria-modal="true" aria-labelledby="requests-modal-title" style="display: none;">
+                    <div class="glass-card animate-fade-in modal-card requests-modal-card">
+                        <button class="btn btn-ghost modal-close" type="button" onclick="closeRequestsModal()" aria-label="Close change requests">
+                            <i data-lucide="x"></i>
+                        </button>
+                        <h2 id="requests-modal-title">Change requests</h2>
+                        <p class="requests-intro">Capture trades and group reshuffles, preview the impact, then apply everything at once. Applied plans are recorded in the change log saved with your session.</p>
+                        <div class="requests-toolbar">
+                            <label class="visually-hidden" for="requests-search">Search requests</label>
+                            <input type="search" id="requests-search" placeholder="Search people, titles, slots…">
+                            <label class="visually-hidden" for="requests-status-filter">Filter requests by status</label>
+                            <select id="requests-status-filter">
+                                <option value="all">All statuses</option>
+                                <option value="new">New</option>
+                                <option value="reviewing">Under review</option>
+                                <option value="applied">Applied</option>
+                                <option value="rejected">Rejected</option>
+                            </select>
+                            <button type="button" class="btn btn-primary" id="requests-new-btn" onclick="newChangeRequest()"><i data-lucide="plus"></i> New request</button>
+                            <button type="button" class="btn btn-ghost" onclick="document.getElementById('requests-import-input').click()"><i data-lucide="upload"></i> Import CSV</button>
+                            <input type="file" id="requests-import-input" accept=".csv" hidden onchange="handleRequestsImport(this)">
+                            <button type="button" class="btn btn-ghost" onclick="exportRequestsCSV()"><i data-lucide="download"></i> Export CSV</button>
+                            <button type="button" class="btn btn-ghost" id="req-set-baseline-btn" onclick="setBaselineFromUI()" title="Snapshot the current schedule as the baseline for diff exports"><i data-lucide="flag"></i> Set baseline</button>
+                            <button type="button" class="btn btn-ghost" onclick="exportBaselineDiff()"><i data-lucide="file-diff"></i> Export changes since baseline</button>
+                        </div>
+                        <p id="requests-baseline-note" class="requests-baseline-note"></p>
+                        <div class="requests-body">
+                            <div id="requests-list" class="requests-list"></div>
+                            <div id="request-editor" class="request-editor"></div>
+                        </div>
                     </div>
                 </div>
 

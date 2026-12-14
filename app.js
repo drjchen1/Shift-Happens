@@ -75,6 +75,10 @@ class ShiftHappensScheduler {
             schedule: {},    // { day: { time: [staff] } }
             history: [],
             redoStack: [],
+            changeRequests: [],
+            changeLog: [],
+            baselineSchedule: null,
+            baselineAt: null,
             nextInstructorId: 1,
             config: {
                 halfHourCourses: ['MA 15800', 'MA 16010', 'MA 16020'],
@@ -100,7 +104,6 @@ class ShiftHappensScheduler {
                 }
             }
         };
-        this.dayRank = { 'Mon': 1, 'Tue': 2, 'Wed': 3, 'Thu': 4, 'Fri': 5 };
     }
 
     // --- Optimization Strategy & Weight Management ---
@@ -216,15 +219,14 @@ class ShiftHappensScheduler {
             && (weights.coverageNonMRRBonus > 0 || weights.coverageMRRBonus > 0)) {
             const missing = this.getMissingCoreForEntries(entries);
             const hasMRR = entries.some(e => e.isMRR);
-            const isCore = (this.state.config.coreCourses || []).some(core => {
+            const np = this.normalizeCourse(person.course);
+            const isCore = np && (this.state.config.coreCourses || []).some(core => {
                 const nc = this.normalizeCourse(core);
-                const np = this.normalizeCourse(person.course);
-                return np.includes(nc) || nc.includes(np);
+                return nc && (np.includes(nc) || nc.includes(np));
             });
             if (isCore && missing.some(m => {
                 const nm = this.normalizeCourse(m);
-                const np = this.normalizeCourse(person.course);
-                return np.includes(nm) || nm.includes(np);
+                return nm && (np.includes(nm) || nm.includes(np));
             })) {
                 score -= hasMRR ? weights.coverageMRRBonus : weights.coverageNonMRRBonus;
             }
@@ -293,6 +295,657 @@ class ShiftHappensScheduler {
         return true;
     }
 
+    // --- Change requests, assignment plans, baseline diff ---
+    // A "plan" is a staged, validated set of assignment changes for a subset of
+    // instructors ({ assignmentsByInstructor: { id: [slotId, ...] } }). Plans are
+    // previewed first (summarizeAssignmentPlan) and applied atomically
+    // (applyAssignmentPlan) so multi-person trades never land half-done.
+
+    createChangeRequest(data = {}) {
+        const stamp = Date.now().toString(36);
+        let id = data.id || `req-${stamp}`;
+        let suffix = 2;
+        while ((this.state.changeRequests || []).some(r => r.id === id)) id = `req-${stamp}-${suffix++}`;
+        const req = {
+            id,
+            title: String(data.title || ''),
+            type: ['direct', 'cycle', 'group'].includes(data.type) ? data.type : 'direct',
+            status: ['new', 'reviewing', 'applied', 'rejected'].includes(data.status) ? data.status : 'new',
+            participants: Array.isArray(data.participants) ? [...data.participants] : [],
+            entries: Array.isArray(data.entries)
+                ? data.entries.map(e => ({ instructorId: e && e.instructorId, slotId: e && e.slotId }))
+                : [],
+            groupTargetCounts: (data.groupTargetCounts && typeof data.groupTargetCounts === 'object')
+                ? { ...data.groupTargetCounts } : {},
+            preferredSlotsByInstructor: (data.preferredSlotsByInstructor && typeof data.preferredSlotsByInstructor === 'object')
+                ? JSON.parse(JSON.stringify(data.preferredSlotsByInstructor)) : {},
+            avoidSlotsByInstructor: (data.avoidSlotsByInstructor && typeof data.avoidSlotsByInstructor === 'object')
+                ? JSON.parse(JSON.stringify(data.avoidSlotsByInstructor)) : {},
+            includeEmpty: !!data.includeEmpty,
+            desiredSlots: Array.isArray(data.desiredSlots) ? [...data.desiredSlots] : [],
+            groupCurrentSlots: Array.isArray(data.groupCurrentSlots) ? [...data.groupCurrentSlots] : [],
+            notes: String(data.notes || ''),
+            createdAt: data.createdAt || new Date().toISOString(),
+            resolvedAt: data.resolvedAt || null
+        };
+        if (!Array.isArray(this.state.changeRequests)) this.state.changeRequests = [];
+        this.state.changeRequests.push(req);
+        return req;
+    }
+
+    summarizeAssignmentPlan(assignmentsByInstructor) {
+        const affectedIds = Object.keys(assignmentsByInstructor || {});
+        const affected = affectedIds
+            .map(id => this.findInstructor(id))
+            .filter(Boolean);
+
+        const countGaps = scheduleObj => {
+            let gaps = 0;
+            const gapSlots = [];
+            (this.state.config.days || []).forEach(day => {
+                this.getSlotsForDay(day).forEach(time => {
+                    const entries = (scheduleObj[day] && scheduleObj[day][time]) || [];
+                    if (this.getMissingCoreForEntries(entries).length && !entries.some(e => e.isMRR)) {
+                        gaps++;
+                        gapSlots.push(`${day} ${time}`);
+                    }
+                });
+            });
+            return { gaps, gapSlots };
+        };
+
+        const clone = JSON.parse(JSON.stringify(this.state.schedule || {}));
+        affected.forEach(inst => {
+            Object.values(clone).forEach(dayObj => {
+                Object.values(dayObj || {}).forEach(entries => {
+                    const kept = entries.filter(e => !this.entryMatchesInstructor(e, inst));
+                    entries.length = 0;
+                    entries.push(...kept);
+                });
+            });
+        });
+        const invalidSlots = [];
+        affected.forEach(inst => {
+            (assignmentsByInstructor[inst.id] || []).forEach(slotId => {
+                const [d, t] = String(slotId).split(' ');
+                if (!clone[d] || !Array.isArray(clone[d][t])) { invalidSlots.push(slotId); return; }
+                clone[d][t].push(this.makeScheduleEntry(inst));
+            });
+        });
+
+        const before = countGaps(this.state.schedule || {});
+        const after = countGaps(clone);
+        const beforeGapSlots = new Set(before.gapSlots);
+
+        const qualityOn = (scheduleObj, person, slotId, assignmentsList) => {
+            const [d, t] = String(slotId).split(' ');
+            const entries = (scheduleObj[d] && scheduleObj[d][t]) || [];
+            return this.scorePlacement(person, d, t, {
+                entries,
+                diversityEntries: entries.filter(e => !this.entryMatchesInstructor(e, person)),
+                assignments: assignmentsList || [],
+                includeCoverage: false
+            });
+        };
+
+        let qualityBefore = 0;
+        let qualityAfter = 0;
+        const conflicts = [];
+        const hours = affected.map(inst => {
+            const beforeList = [...(inst.assignments || [])];
+            const afterList = [...(assignmentsByInstructor[inst.id] || [])];
+            const union = [...new Set([...beforeList, ...afterList])];
+            union.forEach(slotId => {
+                if (beforeList.includes(slotId)) qualityBefore += qualityOn(this.state.schedule, inst, slotId, beforeList);
+                if (afterList.includes(slotId)) qualityAfter += qualityOn(clone, inst, slotId, afterList);
+            });
+            afterList.forEach(slotId => {
+                if (!beforeList.includes(slotId) && (inst.unavail || []).includes(slotId)) {
+                    conflicts.push({ instructorId: inst.id, name: inst.name, slotId });
+                }
+            });
+            return {
+                instructorId: inst.id, name: inst.name, course: inst.course,
+                before: beforeList.length, after: afterList.length, required: inst.required || 0
+            };
+        });
+
+        return {
+            invalidSlots,
+            conflicts,
+            hours,
+            coverageGapsBefore: before.gaps,
+            coverageGapsAfter: after.gaps,
+            newGapSlots: after.gapSlots.filter(s => !beforeGapSlots.has(s)),
+            qualityBefore,
+            qualityAfter,
+            qualityDelta: qualityAfter - qualityBefore
+        };
+    }
+
+    buildAssignmentPlan({ requestId = null, title = '', kind = 'plan', assignmentsByInstructor = {} } = {}) {
+        this.lastPlanError = null;
+        const affectedIds = Object.keys(assignmentsByInstructor || {});
+        if (!affectedIds.length) {
+            this.lastPlanError = 'A plan needs at least one instructor.';
+            return null;
+        }
+        const cleanTargets = {};
+        for (const id of affectedIds) {
+            const inst = this.findInstructor(id);
+            if (!inst) { this.lastPlanError = `Unknown instructor "${id}".`; return null; }
+            const targets = assignmentsByInstructor[id];
+            if (!Array.isArray(targets) || targets.some(t => typeof t !== 'string')) {
+                this.lastPlanError = `${inst.name} has an invalid assignment list.`;
+                return null;
+            }
+            if (new Set(targets).size !== targets.length) {
+                this.lastPlanError = `${inst.name} would be assigned twice to the same slot.`;
+                return null;
+            }
+            cleanTargets[inst.id] = [...targets];
+        }
+
+        const changes = [];
+        affectedIds.forEach(id => {
+            const inst = this.findInstructor(id);
+            const beforeList = inst.assignments || [];
+            const afterList = cleanTargets[inst.id];
+            beforeList.filter(s => !afterList.includes(s)).forEach(slotId => {
+                changes.push({ instructorId: inst.id, name: inst.name, fromSlotId: slotId, toSlotId: null });
+            });
+            afterList.filter(s => !beforeList.includes(s)).forEach(slotId => {
+                changes.push({ instructorId: inst.id, name: inst.name, fromSlotId: null, toSlotId: slotId });
+            });
+        });
+
+        const metrics = this.summarizeAssignmentPlan(cleanTargets);
+        if (metrics.invalidSlots.length) {
+            this.lastPlanError = `Unknown slot(s): ${metrics.invalidSlots.join(', ')}.`;
+            return null;
+        }
+
+        const warnings = [];
+        metrics.conflicts.forEach(c => {
+            warnings.push({
+                type: 'unavailable', severity: 'warning', instructorId: c.instructorId, slotId: c.slotId,
+                message: `${c.name} is unavailable at ${c.slotId} — assigning needs an override.`
+            });
+        });
+        metrics.newGapSlots.forEach(slotId => {
+            warnings.push({
+                type: 'coverage', severity: 'warning', slotId,
+                message: `${slotId} would lose required-course cover with no MRR present.`
+            });
+        });
+
+        return {
+            requestId, title, kind,
+            assignmentsByInstructor: cleanTargets,
+            changes, warnings, metrics,
+            createdAt: new Date().toISOString()
+        };
+    }
+
+    // Direct (2-person) and cyclic (3+-person) trades: entries are ordered
+    // [{ instructorId, slotId }]; each person receives the next person's slot.
+    buildRotationPlan({ requestId = null, title = '', entries = [] } = {}) {
+        this.lastPlanError = null;
+        if (!Array.isArray(entries) || entries.length < 2) {
+            this.lastPlanError = 'A trade needs at least two assignments.';
+            return null;
+        }
+        const seenPeople = new Set();
+        const seenSlots = new Set();
+        for (const entry of entries) {
+            const inst = entry && this.findInstructor(entry.instructorId);
+            if (!inst) { this.lastPlanError = 'Every row of a trade needs a staff member.'; return null; }
+            if (seenPeople.has(inst.id)) { this.lastPlanError = `${inst.name} appears twice in this trade.`; return null; }
+            seenPeople.add(inst.id);
+            if (seenSlots.has(entry.slotId)) { this.lastPlanError = `${entry.slotId} appears twice in this trade.`; return null; }
+            seenSlots.add(entry.slotId);
+            if (!(inst.assignments || []).includes(entry.slotId)) {
+                this.lastPlanError = `${inst.name} is not currently assigned to ${entry.slotId}.`;
+                return null;
+            }
+        }
+        const assignmentsByInstructor = {};
+        entries.forEach((entry, idx) => {
+            const inst = this.findInstructor(entry.instructorId);
+            const receivedSlot = entries[(idx + 1) % entries.length].slotId;
+            // A trade exchanges only the listed slots: every other current
+            // assignment is preserved exactly as-is.
+            assignmentsByInstructor[inst.id] = (inst.assignments || []).map(slot =>
+                slot === entry.slotId ? receivedSlot : slot);
+        });
+        const plan = this.buildAssignmentPlan({
+            requestId, title,
+            kind: entries.length === 2 ? 'direct' : 'cycle',
+            assignmentsByInstructor
+        });
+        if (plan) {
+            // Trades should normally stay within one course: warn (don't
+            // block) when a receiving instructor and the person whose slot
+            // they take share no assigned course.
+            const courseTokens = inst => String(inst.course || '')
+                .split('/').map(c => this.normalizeCourse(c)).filter(Boolean);
+            const sharesCourse = (a, b) => {
+                const bTokens = courseTokens(b);
+                return courseTokens(a).some(token => bTokens.includes(token));
+            };
+            const warnedPairs = new Set();
+            const isMrrPerson = inst => !!inst.isMRR || courseTokens(inst).includes('MRR');
+            entries.forEach((entry, idx) => {
+                const receiver = this.findInstructor(entry.instructorId);
+                const giverEntry = entries[(idx + 1) % entries.length];
+                const giver = this.findInstructor(giverEntry.instructorId);
+                const pairKey = [receiver.id, giver.id].sort().join('|');
+                if (warnedPairs.has(pairKey)) return;
+                warnedPairs.add(pairKey);
+                const receiverIsMrr = isMrrPerson(receiver);
+                const giverIsMrr = isMrrPerson(giver);
+                if (receiverIsMrr !== giverIsMrr) {
+                    // MRR staff cover whichever required course a slot is
+                    // missing, so a course difference is expected — point
+                    // it out informationally instead of warning.
+                    const mrrPerson = receiverIsMrr ? receiver : giver;
+                    const otherPerson = receiverIsMrr ? giver : receiver;
+                    plan.warnings.push({
+                        type: 'course-mismatch-mrr', severity: 'info',
+                        instructorId: receiver.id, slotId: giverEntry.slotId,
+                        message: `${mrrPerson.name} is MRR staff — the course they cover is assigned dynamically per slot, so crossing ${otherPerson.name}'s course (${otherPerson.course || 'no course listed'}) is expected.`
+                    });
+                } else if (!receiverIsMrr && !sharesCourse(receiver, giver)) {
+                    plan.warnings.push({
+                        type: 'course-mismatch', severity: 'warning',
+                        instructorId: receiver.id, slotId: giverEntry.slotId,
+                        message: `${receiver.name} (${receiver.course || 'no course listed'}) and ${giver.name} (${giver.course || 'no course listed'}) are not assigned to the same course — this trade crosses courses.`
+                    });
+                }
+            });
+        }
+        return plan;
+    }
+
+    appendChangeLog(entry) {
+        if (!Array.isArray(this.state.changeLog)) this.state.changeLog = [];
+        this.state.changeLog.push({
+            timestamp: new Date().toISOString(),
+            requestId: entry.requestId || null,
+            title: entry.title || '',
+            kind: entry.kind || 'plan',
+            changes: (entry.changes || []).map(c => ({
+                instructorId: c.instructorId, name: c.name,
+                fromSlotId: c.fromSlotId || null, toSlotId: c.toSlotId || null
+            })),
+            overrideSlots: entry.overrideSlots || []
+        });
+    }
+
+    // Apply a prepared plan atomically: validate everything first, take one
+    // history snapshot, then rewrite only the affected instructors.
+    applyAssignmentPlan(plan, options = {}) {
+        this.lastPlanError = null;
+        if (!plan || typeof plan !== 'object' || !plan.assignmentsByInstructor) {
+            this.lastPlanError = 'No plan to apply.';
+            return false;
+        }
+        const affectedIds = Object.keys(plan.assignmentsByInstructor);
+        if (!affectedIds.length) { this.lastPlanError = 'This plan changes nothing.'; return false; }
+
+        const violations = [];
+        affectedIds.forEach(id => {
+            const inst = this.findInstructor(id);
+            if (!inst) { violations.push(`Unknown instructor "${id}".`); return; }
+            const targets = plan.assignmentsByInstructor[id];
+            if (!Array.isArray(targets)) { violations.push(`${inst.name} has an invalid assignment list.`); return; }
+            if (new Set(targets).size !== targets.length) violations.push(`${inst.name} would be double-booked.`);
+            targets.forEach(slotId => {
+                const [d, t] = String(slotId).split(' ');
+                if (!this.state.schedule[d] || !Array.isArray(this.state.schedule[d][t])) {
+                    violations.push(`${slotId} is not an active slot.`);
+                } else if ((inst.unavail || []).includes(slotId) && !options.allowUnavailable) {
+                    violations.push(`${inst.name} is unavailable at ${slotId}.`);
+                }
+            });
+        });
+        if (violations.length) {
+            this.lastPlanError = violations.slice(0, 5).join(' ');
+            return false;
+        }
+
+        const overrideSlots = (plan.metrics && plan.metrics.conflicts)
+            ? plan.metrics.conflicts.map(c => `${c.name} @ ${c.slotId}`)
+            : [];
+
+        this.saveHistory();
+        const affected = affectedIds.map(id => this.findInstructor(id)).filter(Boolean);
+        affected.forEach(inst => {
+            [...(inst.assignments || [])].forEach(slotId => this.unassignFromSlot(inst, slotId));
+        });
+        affected.forEach(inst => {
+            const targets = plan.assignmentsByInstructor[inst.id] || [];
+            targets.forEach(slotId => {
+                const [d, t] = slotId.split(' ');
+                this.state.schedule[d][t].push(this.makeScheduleEntry(inst));
+                inst.assignments.push(slotId);
+            });
+        });
+        this.syncInstructorCounts();
+        this.state.optimizationCount = 0;
+        this.state.activeAssignment = null;
+        this.appendChangeLog({
+            requestId: plan.requestId, title: plan.title, kind: plan.kind,
+            changes: plan.changes || [], overrideSlots
+        });
+        if (plan.requestId) {
+            const linked = (this.state.changeRequests || []).find(r => r.id === plan.requestId);
+            if (linked && linked.status !== 'applied') {
+                linked.status = 'applied';
+                linked.resolvedAt = new Date().toISOString();
+            }
+        }
+        this.render();
+        return true;
+    }
+
+    // Group reshuffle: rearrange a subset of instructors over a pool of slots
+    // (their current slots by default, optionally a requested wish-list pool
+    // and/or empty slots). Returns up to three distinct candidate plans,
+    // best first, never mutating state.
+    generateGroupReshuffle(options = {}) {
+        this.lastPlanError = null;
+        const participantIds = [...new Set(options.instructorIds || [])];
+        const participants = participantIds.map(id => this.findInstructor(id)).filter(Boolean);
+        if (!participants.length) {
+            this.lastPlanError = 'Select at least one staff member to reshuffle.';
+            return { candidates: [], warnings: [] };
+        }
+        const participantIdSet = new Set(participants.map(p => p.id));
+        const avoidById = options.avoidByInstructor || {};
+        const preferredById = options.preferredByInstructor || {};
+        const targetOf = inst => {
+            const raw = options.targetCounts ? Number(options.targetCounts[inst.id]) : NaN;
+            const wanted = Number.isFinite(raw) ? Math.trunc(raw) : (inst.assignments || []).length;
+            return Math.max(0, wanted);
+        };
+        const isActiveSlot = slotId => {
+            const [d, t] = String(slotId).split(' ');
+            return (this.state.config.days || []).includes(d) && this.getSlotsForDay(d).includes(t);
+        };
+
+        const pool = new Set();
+        const warnings = [];
+        const desired = (options.desiredSlots || []).filter(s => typeof s === 'string' && s.trim());
+        desired.forEach(s => { if (isActiveSlot(s)) pool.add(s); else warnings.push({ type: 'invalid-slot', severity: 'warning', message: `Wish-list slot "${s}" is not an active slot — ignored.` }); });
+        if (!desired.length) {
+            participants.forEach(p => (p.assignments || []).forEach(s => pool.add(s)));
+        }
+        if (options.includeEmpty) {
+            (this.state.config.days || []).forEach(d => {
+                this.getSlotsForDay(d).forEach(t => {
+                    if (!(this.state.schedule[d]?.[t] || []).length) pool.add(`${d} ${t}`);
+                });
+            });
+        }
+        const poolList = [...pool];
+        const slotParts = slotId => { const [d, t] = slotId.split(' '); return [d, t]; };
+        const isFeasible = (inst, slotId) =>
+            !(inst.unavail || []).includes(slotId) && !(avoidById[inst.id] || []).includes(slotId);
+
+        const baseEntriesFor = slotId => {
+            const [d, t] = slotParts(slotId);
+            return ((this.state.schedule[d] && this.state.schedule[d][t]) || [])
+                .filter(e => !participantIdSet.has(e.instructorId) && !participants.some(p => this.entryMatchesInstructor(e, p)));
+        };
+
+        const buildCandidate = (orderMode, jitter) => {
+            const planned = new Map(participants.map(p => [p.id, []]));
+            const plannedBySlot = new Map();
+            const used = new Set();
+            const hash = str => { let h = 0; for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0; return h; };
+            const jitterFor = (inst, slotId) => jitter ? (hash(`${inst.id}|${slotId}|${orderMode}`) % 1000) / 1000 * jitter : 0;
+
+            const scoreFor = (inst, slotId) => {
+                const [d, t] = slotParts(slotId);
+                const entries = [...baseEntriesFor(slotId), ...(plannedBySlot.get(slotId) || [])];
+                let score = this.scorePlacement(inst, d, t, {
+                    entries, assignments: planned.get(inst.id), includeCoverage: true
+                });
+                if ((preferredById[inst.id] || []).includes(slotId)) score -= 5000;
+                // A reshuffle should actually rearrange: reward moving to a
+                // slot the person does not already hold.
+                if (!(inst.assignments || []).includes(slotId)) score -= 120;
+                return score + jitterFor(inst, slotId);
+            };
+
+            const feasibleCount = inst => poolList.filter(s => !used.has(s) && isFeasible(inst, s)).length;
+            const ordered = [...participants].sort((a, b) => {
+                if (orderMode === 'largest') return targetOf(b) - targetOf(a) || feasibleCount(a) - feasibleCount(b);
+                if (orderMode === 'name') return a.name.localeCompare(b.name);
+                return feasibleCount(a) - feasibleCount(b) || targetOf(b) - targetOf(a);
+            });
+
+            let progress = true;
+            while (progress) {
+                progress = false;
+                for (const inst of ordered) {
+                    if (planned.get(inst.id).length >= targetOf(inst)) continue;
+                    const optionsFor = poolList
+                        .filter(s => !used.has(s) && isFeasible(inst, s))
+                        .map(s => ({ slotId: s, score: scoreFor(inst, s) }))
+                        .sort((x, y) => x.score - y.score);
+                    if (!optionsFor.length) continue;
+                    const chosen = optionsFor[0].slotId;
+                    planned.get(inst.id).push(chosen);
+                    used.add(chosen);
+                    if (!plannedBySlot.has(chosen)) plannedBySlot.set(chosen, []);
+                    plannedBySlot.get(chosen).push(this.makeScheduleEntry(inst));
+                    progress = true;
+                }
+            }
+
+            // Local improvement: pairwise swaps and moves to unused pool slots.
+            const planTotal = () => {
+                let total = 0;
+                participants.forEach(inst => {
+                    (planned.get(inst.id) || []).forEach(slotId => {
+                        const [d, t] = slotParts(slotId);
+                        const entries = [...baseEntriesFor(slotId),
+                            ...participants.filter(p => (planned.get(p.id) || []).includes(slotId)).map(p => this.makeScheduleEntry(p))];
+                        total += this.scorePlacement(inst, d, t, {
+                            entries,
+                            diversityEntries: entries.filter(e => !this.entryMatchesInstructor(e, inst)),
+                            assignments: planned.get(inst.id),
+                            includeCoverage: false
+                        });
+                        if ((preferredById[inst.id] || []).includes(slotId)) total -= 5000;
+                        if (!(inst.assignments || []).includes(slotId)) total -= 120;
+                    });
+                });
+                return total;
+            };
+
+            for (let pass = 0; pass < 2; pass++) {
+                let improved = false;
+                const current = planTotal();
+                // Moves to unused pool slots first (matters when the pool is
+                // larger than the total target hours, e.g. includeEmpty).
+                outerMove:
+                for (const inst of participants) {
+                    for (const slotId of [...(planned.get(inst.id) || [])]) {
+                        const plannedSlots = new Set(participants.flatMap(p => planned.get(p.id) || []));
+                        for (const candidate of poolList) {
+                            if (plannedSlots.has(candidate) || !isFeasible(inst, candidate)) continue;
+                            const list = planned.get(inst.id);
+                            const idx = list.indexOf(slotId);
+                            if (idx === -1) continue;
+                            list[idx] = candidate;
+                            if (planTotal() < current - 1e-9) { improved = true; break outerMove; }
+                            list[idx] = slotId;
+                        }
+                    }
+                }
+                if (improved) continue;
+                outer:
+                for (let i = 0; i < participants.length; i++) {
+                    for (let j = i; j < participants.length; j++) {
+                        const a = participants[i];
+                        const b = participants[j];
+                        for (const slotA of [...(planned.get(a.id) || [])]) {
+                            for (const slotB of [...(planned.get(b.id) || [])]) {
+                                if (a === b) {
+                                    if (slotA >= slotB) continue;
+                                } else if (slotA === slotB) continue;
+                                if (a !== b && (!isFeasible(a, slotB) || !isFeasible(b, slotA))) continue;
+                                const aList = planned.get(a.id);
+                                const bList = planned.get(b.id);
+                                const ia = aList.indexOf(slotA);
+                                const ib = bList.indexOf(slotB);
+                                if (ia === -1 || ib === -1) continue;
+                                aList[ia] = slotB; bList[ib] = slotA;
+                                if (planTotal() < current - 1e-9) { improved = true; break outer; }
+                                aList[ia] = slotA; bList[ib] = slotB;
+                            }
+                        }
+                    }
+                }
+                if (!improved) break;
+            }
+
+            const assignmentsByInstructor = {};
+            participants.forEach(p => { assignmentsByInstructor[p.id] = [...planned.get(p.id)].sort(); });
+            const shortfall = participants
+                .filter(p => (planned.get(p.id) || []).length < targetOf(p))
+                .map(p => `${p.name} gets ${(planned.get(p.id) || []).length} of ${targetOf(p)} requested hours`);
+            return { assignmentsByInstructor, quality: planTotal(), shortfall };
+        };
+
+        const variants = [
+            { mode: 'constrained', jitter: 0 },
+            { mode: 'largest', jitter: 3 },
+            { mode: 'name', jitter: 7 }
+        ];
+        const seen = new Set();
+        const candidates = [];
+        variants.forEach(variant => {
+            const built = buildCandidate(variant.mode, variant.jitter);
+            const signature = JSON.stringify(Object.entries(built.assignmentsByInstructor).sort());
+            if (seen.has(signature)) return;
+            seen.add(signature);
+            const plan = this.buildAssignmentPlan({
+                requestId: options.requestId || null,
+                title: options.title || '',
+                kind: 'group',
+                assignmentsByInstructor: built.assignmentsByInstructor
+            });
+            if (!plan) return;
+            plan.quality = built.quality;
+            plan.shortfall = built.shortfall;
+            built.shortfall.forEach(message => {
+                plan.warnings.push({ type: 'shortfall', severity: 'warning', message });
+            });
+            candidates.push(plan);
+        });
+        candidates.sort((a, b) => a.quality - b.quality || a.shortfall.length - b.shortfall.length);
+
+        if (!candidates.length) {
+            this.lastPlanError = 'No feasible reshuffle found for this group and slot pool.';
+        }
+        return { candidates, warnings };
+    }
+
+    // Ranked candidates to fill one slot (for the "fill this slot" finder).
+    getFillCandidates(slotId) {
+        const clean = String(slotId || '').trim();
+        const [d, t] = clean.split(' ');
+        if (!this.state.schedule[d] || !Array.isArray(this.state.schedule[d][t])) return null;
+        const candidates = (this.state.instructors || [])
+            .filter(inst => !(inst.assignments || []).includes(clean))
+            .map(inst => ({
+                instructorId: inst.id, name: inst.name, course: inst.course, isMRR: !!inst.isMRR,
+                required: inst.required || 0, assigned: (inst.assignments || []).length,
+                remaining: (inst.required || 0) - (inst.assignments || []).length,
+                unavailable: (inst.unavail || []).includes(clean),
+                pref: inst.pref || 'No preference',
+                score: this.scorePlacement(inst, d, t)
+            }))
+            .sort((a, b) =>
+                (a.unavailable === b.unavailable ? 0 : a.unavailable ? 1 : -1)
+                || a.score - b.score
+                || b.remaining - a.remaining
+                || a.name.localeCompare(b.name));
+        return {
+            slotId: clean, day: d, time: t,
+            occupantCount: this.state.schedule[d][t].length,
+            candidates
+        };
+    }
+
+    setBaselineSchedule() {
+        this.state.baselineSchedule = JSON.parse(JSON.stringify(this.state.schedule || {}));
+        this.state.baselineAt = new Date().toISOString();
+        return this.state.baselineAt;
+    }
+
+    diffSchedules(baseline, current) {
+        const flatten = scheduleObj => {
+            const map = new Map();
+            Object.entries(scheduleObj || {}).forEach(([day, times]) => {
+                Object.entries(times || {}).forEach(([time, entries]) => {
+                    (entries || []).forEach(entry => {
+                        const id = entry.instructorId || entry.name;
+                        map.set(`${id}|${day} ${time}`, {
+                            instructorId: entry.instructorId || null,
+                            name: entry.name, course: entry.course, slotId: `${day} ${time}`
+                        });
+                    });
+                });
+            });
+            return map;
+        };
+        const before = flatten(baseline);
+        const after = flatten(current);
+        const added = [];
+        const removed = [];
+        after.forEach((value, key) => { if (!before.has(key)) added.push(value); });
+        before.forEach((value, key) => { if (!after.has(key)) removed.push(value); });
+
+        const byInstructor = list => {
+            const grouped = new Map();
+            list.forEach(item => {
+                const key = item.instructorId || item.name;
+                if (!grouped.has(key)) grouped.set(key, []);
+                grouped.get(key).push(item);
+            });
+            grouped.forEach(items => items.sort((a, b) => a.slotId.localeCompare(b.slotId)));
+            return grouped;
+        };
+        const removedBy = byInstructor(removed);
+        const addedBy = byInstructor(added);
+        const moved = [];
+        const addedKept = [];
+        const removedKept = [];
+        const ids = new Set([...removedBy.keys(), ...addedBy.keys()]);
+        ids.forEach(id => {
+            const from = removedBy.get(id) || [];
+            const to = addedBy.get(id) || [];
+            const pairs = Math.min(from.length, to.length);
+            for (let i = 0; i < pairs; i++) {
+                moved.push({ instructorId: from[i].instructorId, name: from[i].name, fromSlotId: from[i].slotId, toSlotId: to[i].slotId });
+            }
+            removedKept.push(...from.slice(pairs));
+            addedKept.push(...to.slice(pairs));
+        });
+        const bySlot = (a, b) => String(a.slotId || a.toSlotId).localeCompare(String(b.slotId || b.toSlotId));
+        return {
+            added: addedKept.sort(bySlot),
+            removed: removedKept.sort(bySlot),
+            moved: moved.sort((a, b) => a.fromSlotId.localeCompare(b.fromSlotId))
+        };
+    }
+
+
     getFeasibilityReport() {
         if (!window.ShiftHappensConstraints) {
             return { feasible: true, issues: [], totalSlots: 0, availableByInstructor: new Map() };
@@ -326,7 +979,13 @@ class ShiftHappensScheduler {
     }
 
     entryMatchesInstructor(entry, instructor) {
-        return entry.instructorId ? entry.instructorId === instructor.id : entry.name === instructor.name;
+        if (entry.instructorId) return entry.instructorId === instructor.id;
+        // Legacy name-only entries: matching by name is only safe when the
+        // name is unambiguous. For duplicate names, refuse to match rather
+        // than delete the wrong person's entry (hydration IDs most entries;
+        // the rest stay clearly orphaned instead of silently corrupting).
+        const sameName = (this.state.instructors || []).filter(i => i.name === entry.name);
+        return sameName.length === 1 && entry.name === instructor.name;
     }
 
     makeScheduleEntry(instructor) {
@@ -346,14 +1005,31 @@ class ShiftHappensScheduler {
             instructorsByName.set(instructor.name, matches);
         });
 
-        Object.values(this.state.schedule || {}).forEach(day => {
-            Object.values(day || {}).forEach(entries => {
+        Object.entries(this.state.schedule || {}).forEach(([day, times]) => {
+            Object.entries(times || {}).forEach(([time, entries]) => {
+                const slotId = `${day} ${time}`;
                 (entries || []).forEach(entry => {
                     if (entry.instructorId) return;
                     const matches = instructorsByName.get(entry.name) || [];
-                    // Legacy sessions identify entries by name. Upgrade only when
-                    // that name is unambiguous; duplicate legacy names remain safe.
-                    if (matches.length === 1) entry.instructorId = matches[0].id;
+                    if (matches.length === 1) {
+                        entry.instructorId = matches[0].id;
+                        return;
+                    }
+                    if (!matches.length) return;
+                    // Duplicate display names: disambiguate by course match,
+                    // the slot the session says they hold, and MRR flag.
+                    // Only a unique top score is trusted.
+                    const scored = matches.map(inst => {
+                        let score = 0;
+                        const instCourse = this.normalizeCourse(inst.course);
+                        if (instCourse && instCourse === this.normalizeCourse(entry.course)) score += 2;
+                        if ((inst.assignments || []).includes(slotId)) score += 2;
+                        if (!!inst.isMRR === !!entry.isMRR) score += 1;
+                        return { inst, score };
+                    }).sort((a, b) => b.score - a.score);
+                    if (scored[0].score > 0 && (scored.length === 1 || scored[0].score > scored[1].score)) {
+                        entry.instructorId = scored[0].inst.id;
+                    }
                 });
             });
         });
@@ -505,6 +1181,10 @@ class ShiftHappensScheduler {
         this.state.schedule = {};
         this.state.history = [];
         this.state.redoStack = [];
+        this.state.changeRequests = [];
+        this.state.changeLog = [];
+        this.state.baselineSchedule = null;
+        this.state.baselineAt = null;
         this.state.activeAssignment = null;
         this.state.optimizationCount = 0;
     }
@@ -629,25 +1309,19 @@ class ShiftHappensScheduler {
         if (!coreCourses.length) return [];
 
         const primaries = entries.filter(e => !e.isMRR).map(e => e.course);
-        const normPrimaries = primaries.map(p => this.normalizeCourse(p));
+        // Empty normalized courses must be dropped: ''.includes(x) style
+        // substring checks would otherwise let a blank course "cover" all.
+        const normPrimaries = primaries.map(p => this.normalizeCourse(p)).filter(Boolean);
 
         const missing = coreCourses.filter(core => {
             const nc = this.normalizeCourse(core);
-            return !normPrimaries.some(np => np.includes(nc) || nc.includes(np));
-        });
+            return nc && !normPrimaries.some(np => np.includes(nc) || nc.includes(np));
+        }).filter(core => this.normalizeCourse(core));
 
         return missing.sort((a, b) =>
             String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' })
         );
     }
-
-    slotNeedsMRR(d, t) {
-        const entries = this.state.schedule[d]?.[t] || [];
-        const missing = this.getMissingCoreForEntries(entries);
-        const hasMRR = entries.some(e => e.isMRR);
-        return missing.length > 0 && !hasMRR;
-    }
-
 
     assignToSlot(person, slotId) {
         const [d, t] = slotId.split(' ');
@@ -902,6 +1576,10 @@ class ShiftHappensScheduler {
 
         this.state.history = []; // Clear history on new generation
         this.state.redoStack = [];
+        this.state.changeRequests = [];
+        this.state.changeLog = [];
+        this.state.baselineSchedule = null;
+        this.state.baselineAt = null;
         this.state.importReport = null;
         this.state.instructors = finalInstructors;
         this.ensureInstructorIds();
@@ -959,9 +1637,11 @@ class ShiftHappensScheduler {
 
             let score = -1;
 
-            if (lastExact) {
+            const firstCompatible = firstOverlap > 0 || firstInitialMatch || firstFuzzy
+                || !targetFirstClean || !candFirstClean;
+            if (lastExact && firstCompatible) {
                 score = 100 + totalOverlap * 10;
-            } else if (lastFuzzy && (firstOverlap > 0 || firstInitialMatch || firstFuzzy || !targetFirstClean || !candFirstClean)) {
+            } else if (lastFuzzy && firstCompatible) {
                 score = 70 - lastDist * 10 + totalOverlap * 10;
             } else if (targetTokens.size >= 2 && totalOverlap === targetTokens.size && targetTokens.size === candTokens.size) {
                 // Reversed first/last name exact token set match (e.g. "Idowu, Kabir" vs "Kabir, Idowu")
@@ -1067,8 +1747,8 @@ class ShiftHappensScheduler {
         await this.optimizeSchedule();
         await this.relocateImprovements();
 
-        console.log("Detected Core Courses:", this.state.config.coreCourses);
         this.saveHistory(); // Save initial stable state
+        this.setBaselineSchedule();
         this.state.optimizationCount = 0;
         this.state.activeAssignment = null;
         this.render();
@@ -1082,12 +1762,20 @@ class ShiftHappensScheduler {
                 name: i.name,
                 assigned: (i.assignments || []).length,
                 assignments: [...(i.assignments || [])]
-            }))
+            })),
+            changeRequests: JSON.parse(JSON.stringify(this.state.changeRequests || [])),
+            changeLog: JSON.parse(JSON.stringify(this.state.changeLog || []))
         };
     }
 
     restoreSnapshot(snapshot) {
         this.state.schedule = JSON.parse(JSON.stringify(snapshot.schedule));
+        if (Array.isArray(snapshot.changeRequests)) {
+            this.state.changeRequests = JSON.parse(JSON.stringify(snapshot.changeRequests));
+        }
+        if (Array.isArray(snapshot.changeLog)) {
+            this.state.changeLog = JSON.parse(JSON.stringify(snapshot.changeLog));
+        }
         (snapshot.instructors || []).forEach(saved => {
             const inst = this.findInstructor(saved.id || saved.name);
             if (inst) {
@@ -1116,8 +1804,11 @@ class ShiftHappensScheduler {
         if (!Array.isArray(this.state.redoStack)) this.state.redoStack = [];
         this.state.redoStack.push(this.snapshotState());
 
-        this.state.history.pop(); // Remove current
-        const prev = this.state.history[this.state.history.length - 1]; // Get previous
+        // History holds pre-action snapshots (pushed by saveHistory before
+        // each mutation, plus the post-generation baseline). Restoring the
+        // popped snapshot undoes exactly one action — restoring the new
+        // top instead would skip a step after consecutive actions.
+        const prev = this.state.history.pop();
         this.restoreSnapshot(prev);
     }
 
@@ -1325,9 +2016,13 @@ class ShiftHappensScheduler {
 
             const unavailRaw = row['Total Unavailability'] || row.unavailability || "";
             const tokens = unavailRaw ? String(unavailRaw).split(',').map(x => x.trim()).filter(Boolean) : [];
-            const slotPattern = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{2}:\d{2}$/;
-            const unavail = tokens.filter(x => slotPattern.test(x));
-            const invalidTokens = tokens.filter(x => !slotPattern.test(x));
+            const slotPattern = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\d{2}):(\d{2})$/;
+            const tokenOk = x => {
+                const m = slotPattern.exec(x);
+                return !!m && Number(m[2]) <= 23 && Number(m[3]) <= 59;
+            };
+            const unavail = tokens.filter(tokenOk);
+            const invalidTokens = tokens.filter(x => !tokenOk(x));
             if (invalidTokens.length) {
                 issues.push(`${name}: unrecognized unavailability entries (${invalidTokens.join(', ')}) — ignored.`);
             }
@@ -1347,6 +2042,10 @@ class ShiftHappensScheduler {
         this.state.instructors = instructors;
         this.state.history = [];
         this.state.redoStack = [];
+        this.state.changeRequests = [];
+        this.state.changeLog = [];
+        this.state.baselineSchedule = null;
+        this.state.baselineAt = null;
         this.state.lastImportIssues = issues;
         this.state.importReport = issues.length ? {
             surveyResponses: 0, surveyPeople: 0, sectionsRead: 0,
@@ -1373,6 +2072,10 @@ class ShiftHappensScheduler {
         this.state.importReport = report || null;
         this.state.history = [];
         this.state.redoStack = [];
+        this.state.changeRequests = [];
+        this.state.changeLog = [];
+        this.state.baselineSchedule = null;
+        this.state.baselineAt = null;
         this.ensureInstructorIds();
         this.syncInstructorCounts();
         this.computeCoreCourses();
@@ -1384,6 +2087,10 @@ class ShiftHappensScheduler {
         this.state.instructors = [];
         this.state.history = [];
         this.state.redoStack = [];
+        this.state.changeRequests = [];
+        this.state.changeLog = [];
+        this.state.baselineSchedule = null;
+        this.state.baselineAt = null;
         this.computeCoreCourses();
         if (this.onPreview) this.onPreview(this.state);
     }
@@ -1412,13 +2119,22 @@ class ShiftHappensScheduler {
                 delete inst.phone;
             });
         }
+        const changeRequests = JSON.parse(JSON.stringify(this.state.changeRequests || []));
+        if (options.redactPrivate) {
+            changeRequests.forEach(req => { req.notes = ''; });
+        }
         const payload = {
             version: "1.0",
             timestamp: new Date().toISOString(),
             autosave: !!options.autosave,
             config: JSON.parse(JSON.stringify(this.state.config)),
             instructors,
-            schedule: JSON.parse(JSON.stringify(this.state.schedule))
+            schedule: JSON.parse(JSON.stringify(this.state.schedule)),
+            changeRequests,
+            changeLog: JSON.parse(JSON.stringify(this.state.changeLog || [])),
+            baselineSchedule: this.state.baselineSchedule
+                ? JSON.parse(JSON.stringify(this.state.baselineSchedule)) : null,
+            baselineAt: this.state.baselineAt || null
         };
         return JSON.stringify(payload, null, 2);
     }
@@ -1476,6 +2192,21 @@ class ShiftHappensScheduler {
                     });
                 });
             }
+        }
+        if (data.changeRequests !== undefined) {
+            if (!Array.isArray(data.changeRequests)) errors.push('Session change requests must be a list.');
+            else data.changeRequests.forEach((req, idx) => {
+                if (!req || typeof req !== 'object' || Array.isArray(req)) {
+                    errors.push(`Change request ${idx + 1} is not an object.`);
+                }
+            });
+        }
+        if (data.changeLog !== undefined && !Array.isArray(data.changeLog)) {
+            errors.push('Session change log must be a list.');
+        }
+        if (data.baselineSchedule !== undefined && data.baselineSchedule !== null
+            && (typeof data.baselineSchedule !== 'object' || Array.isArray(data.baselineSchedule))) {
+            errors.push('Session baseline schedule must be an object keyed by day.');
         }
         return errors;
     }
@@ -1556,6 +2287,22 @@ class ShiftHappensScheduler {
         this.state.importReport = null;
         this.state.history = [];
         this.state.redoStack = [];
+        this.state.changeRequests = [];
+        (Array.isArray(data.changeRequests) ? data.changeRequests : []).forEach(raw => {
+            this.createChangeRequest(raw && typeof raw === 'object' ? raw : {});
+        });
+        this.state.changeLog = Array.isArray(data.changeLog)
+            ? JSON.parse(JSON.stringify(data.changeLog)) : [];
+        if (data.baselineSchedule && typeof data.baselineSchedule === 'object' && !Array.isArray(data.baselineSchedule)) {
+            this.state.baselineSchedule = JSON.parse(JSON.stringify(data.baselineSchedule));
+            this.state.baselineAt = data.baselineAt || null;
+        } else if (this.state.schedule && Object.keys(this.state.schedule).length) {
+            this.state.baselineSchedule = JSON.parse(JSON.stringify(this.state.schedule));
+            this.state.baselineAt = new Date().toISOString();
+        } else {
+            this.state.baselineSchedule = null;
+            this.state.baselineAt = null;
+        }
         this.computeCoreCourses();
         this.saveHistory();
 

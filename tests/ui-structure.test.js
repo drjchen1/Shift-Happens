@@ -106,3 +106,93 @@ test('repository hygiene: license, CI, docs, and no stale old/ copy', () => {
   assert.match(gitignore, /!sample_math_practice\.csv/, '.gitignore should re-include the synthetic sample');
   assert.match(gitignore, /!package\.json/, '.gitignore should not ignore package.json');
 });
+
+test('change-requests workspace contract spans nav, modal, UI, and engine', () => {
+  const index = read('index.html');
+  const ui = read('ui.js');
+  const app = read('app.js');
+  assert.match(index, /id="requests-pending-count"/, 'nav should carry the pending-requests badge');
+  for (const id of ['requests-modal', 'requests-list', 'request-editor', 'requests-search',
+    'requests-status-filter', 'requests-import-input', 'requests-baseline-note']) {
+    assert.match(index, new RegExp(`id="${id}"`), `index.html missing #${id}`);
+  }
+  for (const fn of ['openRequestsModal', 'newChangeRequest', 'previewCurrentRequestPlan',
+    'applyCurrentPlan', 'exportRequestsCSV', 'handleRequestsImport', 'exportBaselineDiff',
+    'setBaselineFromUI', 'updateRequestsBadge']) {
+    assert.ok(ui.includes(`function ${fn}(`), `ui.js should define ${fn}`);
+  }
+  for (const fn of ['createChangeRequest', 'buildRotationPlan', 'buildAssignmentPlan',
+    'applyAssignmentPlan', 'generateGroupReshuffle', 'summarizeAssignmentPlan',
+    'appendChangeLog', 'getFillCandidates', 'diffSchedules', 'setBaselineSchedule']) {
+    assert.ok(app.includes(`${fn}(`), `app.js should define ${fn}`);
+  }
+  assert.match(app, /changeRequests/, 'app.js sessions should persist change requests');
+  assert.match(app, /baselineSchedule/, 'app.js sessions should persist the baseline');
+});
+
+test('fill-this-slot finder contract spans grid, modal, UI, and engine', () => {
+  const index = read('index.html');
+  const ui = read('ui.js');
+  for (const id of ['fill-modal', 'fill-modal-title', 'fill-modal-summary', 'fill-candidate-list']) {
+    assert.match(index, new RegExp(`id="${id}"`), `index.html missing #${id}`);
+  }
+  assert.match(ui, /function openFillSlotModal\(/, 'ui.js should define openFillSlotModal');
+  assert.match(ui, /handleGridCellClick\(/, 'grid cells should open the finder on click');
+  assert.match(ui, /getFillCandidates\(/, 'finder should read candidates from the engine');
+});
+
+test('department upload accepts .txt MRR-only lists', () => {
+  const index = read('index.html');
+  const ui = read('ui.js');
+  assert.match(index, /id="file-input"[^>]*accept="\.csv,\.txt"/, 'department file picker should allow .txt');
+  assert.ok(ui.includes('async function readMrrFile('), 'ui.js should define readMrrFile');
+  assert.match(ui, /parseMrrList\(text/, 'plain-text MRR lists should go through parseMrrList');
+  assert.ok(ui.includes("return 'mrr'"), 'sniffer should classify .txt files as the MRR list');
+});
+
+test('MRR-involved trades render an informational note, distinct from warnings', () => {
+  assert.ok(read('app.js').includes('course-mismatch-mrr'), 'engine should emit the MRR course note');
+  assert.ok(read('ui.js').includes('req-note'), 'preview should render info notes with the req-note style');
+  assert.match(read('style.css'), /\.req-note/, 'CSS should define the info-note style');
+});
+
+test('audit fixes: toast layering, editor sync, autosave clearing, history buttons, dead code', () => {
+  const ui = read('ui.js');
+  const css = read('style.css');
+  const index = read('index.html');
+  const app = read('app.js');
+
+  // Toasts sit below modal overlays so they can't cover dialog buttons.
+  assert.match(css, /\.toast-region[^}]*z-index:\s*1100/, 'toast region should layer below modals');
+  assert.match(css, /\.modal-overlay[^}]*z-index:\s*1200/, 'modal overlay layering reference');
+
+  // Editor persistence syncs rotation rows + group fields; edits invalidate previews.
+  const persistSlice = ui.slice(ui.indexOf('function persistDraftSilent'), ui.indexOf('function firstInstructorsWithAssignments'));
+  assert.ok(persistSlice.includes('readRotationEntries()'), 'persist should sync rotation rows');
+  assert.ok(persistSlice.includes('syncGroupFieldsFromDOM()'), 'persist should sync group fields');
+  assert.ok(ui.includes('function invalidateRequestPlan('), 'ui.js should define invalidateRequestPlan');
+  assert.ok(ui.split('invalidateRequestPlan()').length >= 4, 'row/group edits should invalidate previews');
+
+  // Empty rosters clear the autosave instead of leaving a stale draft.
+  const saveSlice = ui.slice(ui.indexOf('function saveAutosaveDraft'), ui.indexOf('function refreshAutosaveRestoreUI'));
+  assert.ok(saveSlice.includes('storageRemove(AUTOSAVE_KEY)'), 'empty roster should clear autosave');
+
+  // Undo/Redo buttons reflect stack state.
+  assert.match(index, /id="undo-btn"/);
+  assert.match(index, /id="redo-btn"/);
+  assert.ok(ui.includes('function updateHistoryButtons('));
+
+  // Time-range validation helper.
+  assert.ok(ui.includes('function isValidHHMM('), 'ui.js should validate time ranges, not just format');
+
+  // No undefined --bg variable anywhere; no dead engine symbols.
+  for (const [name, source] of [['style.css', css], ['ui.js', ui], ['index.html', index]]) {
+    assert.ok(!source.includes('var(--bg)'), `${name} should not use undefined var(--bg)`);
+  }
+  assert.ok(!app.includes('slotNeedsMRR'), 'dead slotNeedsMRR should be removed');
+  assert.ok(!app.includes('dayRank'), 'dead dayRank should be removed');
+  assert.equal(exists('tests/csv.js'), false, 'unused tests/csv.js should be removed');
+
+  // Help page shares the app's persisted theme.
+  assert.ok(read('Shift_Happens_Help.html').includes('shiftHappensTheme'));
+});
