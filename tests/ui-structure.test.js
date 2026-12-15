@@ -196,3 +196,23 @@ test('audit fixes: toast layering, editor sync, autosave clearing, history butto
   // Help page shares the app's persisted theme.
   assert.ok(read('Shift_Happens_Help.html').includes('shiftHappensTheme'));
 });
+
+test('staffing targets, candidate schedules, trade finder, and rebalance contracts', () => {
+  const index = read('index.html');
+  const ui = read('ui.js');
+  const app = read('app.js');
+  assert.match(index, /id="slot-target-total"/, 'preview should expose the per-slot staffing target');
+  assert.match(index, /id="generate-candidates-btn"/, 'preview should expose candidate generation');
+  assert.match(index, /id="candidates-modal"/, 'candidates modal should exist');
+  assert.match(index, /id="rebalance-modal"/, 'rebalance modal should exist');
+  for (const fn of ['setCourseTargetUI', 'setSlotTargetTotalUI', 'generateCandidateSchedulesUI',
+    'applyCandidateByIndex', 'openRebalanceModal', 'reviewRebalance']) {
+    assert.ok(ui.includes(`function ${fn}(`), `ui.js should define ${fn}`);
+  }
+  for (const fn of ['setCourseTarget', 'setSlotTargetTotal', 'getCourseTarget', 'getCoverageDeficit',
+    'computeScheduleScore', 'findTradeChain']) {
+    assert.ok(app.includes(`${fn}(`), `app.js should define ${fn}`);
+  }
+  assert.ok(ui.includes("'preferredSlots'"), 'preview should edit preferred slots');
+  assert.ok(ui.includes('req-finder-instructor'), 'requests editor should include the trade finder fields');
+});

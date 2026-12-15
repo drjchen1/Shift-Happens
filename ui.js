@@ -1080,6 +1080,20 @@ window.scheduler.onPreview = (state) => {
                 </select>
             </div>
 
+            <div style="border-top: 1px solid var(--border); padding-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+                <label style="display:flex;flex-direction:column;gap:4px;font-size:0.75rem;font-weight:600;color:var(--text-muted);">Preferred slots (soft)
+                    <input type="text" value="${escAttr((inst.preferredSlots || []).join(', '))}" placeholder="Mon 09:30, Tue 10:30"
+                        oninput="window.scheduler.updateInstructor(${idx}, 'preferredSlots', this.value)"
+                        style="font-size: 0.78rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--card-bg); color: var(--text); font-family: inherit;"
+                        title="Slots this person would prefer (scored softly, not required)">
+                </label>
+                <label style="display:flex;flex-direction:column;gap:4px;font-size:0.75rem;font-weight:600;color:var(--text-muted);">Avoid slots (soft)
+                    <input type="text" value="${escAttr((inst.avoidSlots || []).join(', '))}" placeholder="Fri 09:30"
+                        oninput="window.scheduler.updateInstructor(${idx}, 'avoidSlots', this.value)"
+                        style="font-size: 0.78rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--card-bg); color: var(--text); font-family: inherit;"
+                        title="Slots this person would rather avoid (scored softly; use Constraints for hard unavailability)">
+                </label>
+            </div>
             <div style="border-top: 1px solid var(--border); padding-top: 12px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
                     <span style="font-size: 0.75rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;">Constraints</span>
@@ -1121,6 +1135,8 @@ window.scheduler.onPreview = (state) => {
 function renderCourseCoverageUI() {
     const container = document.getElementById('course-chips-container');
     if (!container) return;
+    const slotTargetEl = document.getElementById('slot-target-total');
+    if (slotTargetEl) slotTargetEl.value = window.scheduler.state.config.slotTargetTotal ?? '';
     
     const scheduler = window.scheduler;
     const available = scheduler.getAvailableCourses ? scheduler.getAvailableCourses() : [];
@@ -1142,6 +1158,9 @@ function renderCourseCoverageUI() {
                  data-course="${escAttr(course)}" onclick="toggleCourseUI(this.dataset.course)" onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleCourseUI(this.dataset.course); }" title="Click to ${isSelected ? 'uncheck' : 'require'} coverage for ${escAttr(course)}">
                 <input type="checkbox" ${isSelected ? 'checked' : ''} style="cursor: pointer; pointer-events: none;" />
                 <span style="font-weight: 700; font-size: 0.85rem; color: ${textCol};">${escHtml(course)}</span>
+                ${isSelected ? `<input type="number" class="course-target-input" data-course="${escAttr(course)}" min="1" max="9" value="${window.scheduler.getCourseTarget(course)}"
+                    aria-label="Desired coverage count per slot for ${escAttr(course)}" title="Desired coverage count per slot (soft target)"
+                    onclick="event.stopPropagation()" onchange="setCourseTargetUI(this.dataset.course, this.value)">` : ''}
                 ${isDetected ? '<span style="font-size: 0.65rem; background: var(--border); padding: 1px 5px; border-radius: 4px; color: var(--text-muted); font-weight: 600;">Taught</span>' : ''}
                 ${isCustom ? `
                     <button type="button" class="btn btn-ghost" style="padding: 0; margin-left: 2px; color: var(--danger); width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; line-height: 1;"
@@ -1405,7 +1424,7 @@ window.scheduler.onRender = (state) => {
                     const share = mrrEntries.length ? Math.ceil(missing.length / mrrEntries.length) : 0;
                     mrrEntries.forEach((entry, i) => {
                         const claims = share ? missing.slice(i * share, (i + 1) * share) : [];
-                        claimByEntry.set(entry, claims.length ? `MRR / ${claims.join(', ')}` : 'MRR/Gen');
+                        claimByEntry.set(entry, claims.length ? `MRR / ${[...new Set(claims)].join(', ')}` : 'MRR/Gen');
                     });
                 }
 
@@ -2135,7 +2154,7 @@ function renderRequestEditor() {
     const req = editingRequest;
     const statusOptions = [['new', 'New'], ['reviewing', 'Under review'], ['applied', 'Applied'], ['rejected', 'Rejected']]
         .map(([value, label]) => `<option value="${value}" ${req.status === value ? 'selected' : ''}>${label}</option>`).join('');
-    const typeOptions = [['direct', 'Direct trade (2 people)'], ['cycle', 'Multi-way cycle (3+ people)'], ['group', 'Group reshuffle (auto-arrange)']]
+    const typeOptions = [['direct', 'Direct trade (2 people)'], ['cycle', 'Multi-way cycle (3+ people)'], ['group', 'Group reshuffle (auto-arrange)'], ['finder', 'Find a trade (auto)']]
         .map(([value, label]) => `<option value="${value}" ${req.type === value ? 'selected' : ''}>${label}</option>`).join('');
 
     let typeSection = '';
@@ -2161,6 +2180,30 @@ function renderRequestEditor() {
             </div>
             <div id="req-group-targets" class="req-group-targets"></div>
             <p class="request-item-meta">Auto-arrange keeps each person’s hours by default (edit above), respects unavailable times, and rewards actually changing slots. “Preferred” slots get a large bonus; “Avoid” slots are excluded.</p>`;
+    } else if (req.type === 'finder') {
+        const fEntry = (req.entries && req.entries[0]) || {};
+        const firstDay = (sch.state.config.days || [])[0] || 'Mon';
+        const finderTimes = sch.getSlotsForDay(firstDay);
+        typeSection = `
+            <p class="request-item-meta">Pick someone and the slot they'd like. The finder searches direct swaps and short chains (each person receives the next person's slot) that land them there without unavailable-time assignments.</p>
+            <div class="req-row-2">
+                <div><label class="req-field-label" for="req-finder-instructor">Staff member</label>
+                    <select class="req-select" id="req-finder-instructor">${instructorOptionsHtml(fEntry.instructorId)}</select></div>
+                <div><label class="req-field-label" for="req-finder-slot">Their slot to trade away</label>
+                    <select class="req-select" id="req-finder-slot">${assignmentOptionsHtml(fEntry.instructorId, fEntry.slotId)}</select></div>
+            </div>
+            <div class="req-row-2">
+                <div><label class="req-field-label" for="req-finder-day">Desired day</label>
+                    <select class="req-select" id="req-finder-day">${(sch.state.config.days || []).map(d => `<option value="${escAttr(d)}" ${d === firstDay ? 'selected' : ''}>${escHtml(d)}</option>`).join('')}</select></div>
+                <div><label class="req-field-label" for="req-finder-time">Desired time</label>
+                    <select class="req-select" id="req-finder-time">${finderTimes.map(time => `<option value="${escAttr(time)}">${escHtml(time)}</option>`).join('')}</select></div>
+            </div>
+            <div><label class="req-field-label" for="req-finder-max">Longest chain (people including them)</label>
+                <select class="req-select" id="req-finder-max">
+                    <option value="2">2 — direct swap only</option>
+                    <option value="3" selected>3</option>
+                    <option value="4">4</option>
+                </select></div>`;
     } else {
         const entries = (req.entries && req.entries.length ? req.entries : defaultEntriesFor(req.participants || []));
         const canRemove = entries.length > 2;
@@ -2228,6 +2271,20 @@ function renderRequestEditor() {
         const desiredEl = document.getElementById('req-desired-slots');
         if (desiredEl) desiredEl.addEventListener('change', syncGroupFieldsFromDOM);
         renderGroupTargets();
+    } else if (req.type === 'finder') {
+        const finderInst = document.getElementById('req-finder-instructor');
+        const finderSlot = document.getElementById('req-finder-slot');
+        const finderDay = document.getElementById('req-finder-day');
+        const finderTime = document.getElementById('req-finder-time');
+        if (finderInst) finderInst.addEventListener('change', () => {
+            if (finderSlot) finderSlot.innerHTML = assignmentOptionsHtml(finderInst.value, '');
+            invalidateRequestPlan();
+        });
+        if (finderDay) finderDay.addEventListener('change', () => {
+            if (finderTime) finderTime.innerHTML = sch.getSlotsForDay(finderDay.value).map(time => `<option value="${escAttr(time)}">${escHtml(time)}</option>`).join('');
+            invalidateRequestPlan();
+        });
+        [finderSlot, finderTime].forEach(sel => { if (sel) sel.addEventListener('change', invalidateRequestPlan); });
     } else {
         const rowsHost = document.getElementById('req-rotation-rows');
         if (rowsHost) {
@@ -2305,6 +2362,19 @@ function previewCurrentRequestPlan() {
         if (result.warnings && result.warnings.length && candidates.length) {
             candidates[0].warnings = [...(result.warnings || []), ...candidates[0].warnings];
         }
+    } else if (editingRequest.type === 'finder') {
+        const instructorId = document.getElementById('req-finder-instructor')?.value || '';
+        const fromSlotId = document.getElementById('req-finder-slot')?.value || '';
+        const desiredSlotId = `${document.getElementById('req-finder-day')?.value || ''} ${document.getElementById('req-finder-time')?.value || ''}`.trim();
+        const maxPeople = Number(document.getElementById('req-finder-max')?.value || 3);
+        candidates = sch.findTradeChain({
+            instructorId, fromSlotId, desiredSlotId, maxPeople,
+            requestId: editingRequest.id, title: editingRequest.title
+        });
+        if (candidates.length && candidates[0].entries) {
+            editingRequest.entries = candidates[0].entries;
+            editingRequest.participants = [...new Set(candidates[0].entries.map(e => e.instructorId))];
+        }
     } else {
         const entries = readRotationEntries();
         editingRequest.entries = entries;
@@ -2319,10 +2389,12 @@ function previewCurrentRequestPlan() {
         return;
     }
     candidates.sort((a, b) => (a.quality ?? 0) - (b.quality ?? 0));
+    // Persist first: syncing the editor invalidates any previous plan, so
+    // the freshly generated candidates must be stored afterwards.
+    persistDraftSilent();
     currentCandidates = candidates;
     selectedCandidateIndex = 0;
     currentPlan = candidates[0];
-    persistDraftSilent();
     renderPlanPreview();
 }
 
@@ -2376,6 +2448,10 @@ function renderPlanPreview() {
     if (candidateEl) candidateEl.addEventListener('change', () => {
         selectedCandidateIndex = Number(candidateEl.value) || 0;
         currentPlan = currentCandidates[selectedCandidateIndex];
+        if (currentPlan && currentPlan.entries) {
+            editingRequest.entries = currentPlan.entries;
+            editingRequest.participants = [...new Set(currentPlan.entries.map(e => e.instructorId))];
+        }
         renderPlanPreview();
     });
     const applyBtn = document.getElementById('req-apply-btn');
@@ -2404,6 +2480,7 @@ async function applyCurrentPlan() {
         showToast(sch.lastPlanError || 'This plan could not be applied.', 'error');
         return;
     }
+    if (editingRequest.type === 'finder') editingRequest.type = currentPlan.kind || 'cycle';
     editingRequest.status = 'applied';
     editingRequest.resolvedAt = new Date().toISOString();
     if (!editingRequest.title.trim()) editingRequest.title = suggestedRequestTitle(editingRequest);
@@ -2704,6 +2781,205 @@ function closeFillModal() {
     fillReturnFocus = null;
 }
 
+
+// --- Staffing targets (soft preferences) ---
+function setCourseTargetUI(course, value) {
+    window.scheduler.setCourseTarget(course, value);
+    scheduleAutosave();
+}
+function setSlotTargetTotalUI(value) {
+    window.scheduler.setSlotTargetTotal(value);
+    scheduleAutosave();
+}
+
+// --- Candidate schedules ---
+let candidateSchedules = [];
+let candidateAppliedIndex = -1;
+let generatingCandidates = false;
+
+async function generateCandidateSchedulesUI() {
+    if (generatingCandidates) return;
+    const sch = window.scheduler;
+    if (!sch.state.instructors.length) {
+        showToast('Load a roster first, then generate candidates.', 'error');
+        return;
+    }
+    generatingCandidates = true;
+    const candBtn = document.getElementById('generate-candidates-btn');
+    const mainBtn = document.getElementById('make-schedule-btn');
+    const candBtnHtml = candBtn ? candBtn.innerHTML : '';
+    const mainBtnHtml = mainBtn ? mainBtn.innerHTML : '';
+    if (candBtn) { candBtn.disabled = true; candBtn.innerHTML = '<span>Generating candidates…</span>'; }
+    if (mainBtn) mainBtn.disabled = true;
+    try {
+        const presets = [
+            { id: 'balanced', label: 'Balanced' },
+            { id: 'staff_preferences', label: 'Staff preference focus' },
+            { id: 'subject_coverage', label: 'Subject coverage focus' }
+        ];
+        candidateSchedules = [];
+        for (const preset of presets) {
+            sch.setOptimizationPreset(preset.id);
+            await sch.runScheduler();
+            candidateSchedules.push({
+                preset: preset.id,
+                label: preset.label,
+                schedule: JSON.parse(JSON.stringify(sch.state.schedule)),
+                instructors: JSON.parse(JSON.stringify(sch.state.instructors)),
+                score: sch.computeScheduleScore(sch.state.schedule, sch.state.instructors)
+            });
+        }
+        let bestIdx = 0;
+        candidateSchedules.forEach((cand, i) => {
+            if (cand.score.overall > candidateSchedules[bestIdx].score.overall) bestIdx = i;
+        });
+        applyCandidateSchedule(candidateSchedules[bestIdx]);
+        candidateAppliedIndex = bestIdx;
+        openCandidatesModal();
+        showToast('Three candidate schedules generated — pick a starting point.', 'success');
+    } catch (err) {
+        console.error(err);
+        showToast(`Candidate generation failed: ${err.message}`, 'error');
+    } finally {
+        generatingCandidates = false;
+        if (candBtn) { candBtn.disabled = false; candBtn.innerHTML = candBtnHtml; }
+        if (mainBtn) { mainBtn.disabled = false; mainBtn.innerHTML = mainBtnHtml; }
+        refreshIcons();
+    }
+}
+
+function applyCandidateSchedule(candidate) {
+    const sch = window.scheduler;
+    sch.state.instructors = JSON.parse(JSON.stringify(candidate.instructors));
+    sch.state.schedule = JSON.parse(JSON.stringify(candidate.schedule));
+    sch.syncInstructorCounts();
+    sch.setOptimizationPreset(candidate.preset);
+    sch.computeCoreCourses();
+    sch.state.history = [];
+    sch.state.redoStack = [];
+    sch.saveHistory();
+    sch.setBaselineSchedule();
+    sch.render();
+}
+
+function renderCandidatesList() {
+    const host = document.getElementById('candidates-list');
+    if (!host) return;
+    host.innerHTML = candidateSchedules.map((cand, idx) => {
+        const isCurrent = idx === candidateAppliedIndex;
+        const s = cand.score;
+        return `<div class="candidate-card ${isCurrent ? 'is-current' : ''}">
+            <div class="candidate-score">${s.overall}<span class="score-max">/100</span></div>
+            <div class="candidate-main">
+                <strong>${escHtml(cand.label)}</strong>
+                <div class="request-item-meta">Coverage ${s.coverageScore}% · Assigned ${s.assignmentScore}% · B2B ${s.b2bScore}% · Balance ${s.balanceScore}% · Gaps ${s.gaps}</div>
+            </div>
+            <button type="button" class="btn ${isCurrent ? 'btn-ghost' : 'btn-primary'} candidate-use-btn" data-idx="${idx}"
+                ${isCurrent ? 'disabled' : ''} onclick="applyCandidateByIndex(this.dataset.idx)">
+                ${isCurrent ? 'Current schedule' : 'Use this schedule'}
+            </button>
+        </div>`;
+    }).join('');
+}
+
+function openCandidatesModal() {
+    renderCandidatesList();
+    const modal = document.getElementById('candidates-modal');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    modal.classList.remove('hidden');
+    const closeBtn = modal.querySelector('.modal-close');
+    if (closeBtn) closeBtn.focus();
+}
+
+function closeCandidatesModal() {
+    const modal = document.getElementById('candidates-modal');
+    if (modal) { modal.style.display = 'none'; modal.classList.add('hidden'); }
+}
+
+function applyCandidateByIndex(idx) {
+    const candidate = candidateSchedules[Number(idx)];
+    if (!candidate) return;
+    applyCandidateSchedule(candidate);
+    candidateAppliedIndex = Number(idx);
+    renderCandidatesList();
+    showToast(`Loaded the ${candidate.label} candidate schedule.`, 'success');
+}
+
+// --- Post-generation rebalance (creates a group reshuffle request) ---
+let rebalanceReturnFocus = null;
+
+function openRebalanceModal() {
+    rebalanceReturnFocus = document.activeElement;
+    const host = document.getElementById('rebalance-people');
+    if (host) {
+        host.innerHTML = [...window.scheduler.state.instructors]
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map(inst => `<div class="rebalance-row">
+                <label class="rebalance-check">
+                    <input type="checkbox" class="rebalance-person" value="${escAttr(inst.id)}" checked>
+                    <span>${escHtml(inst.name)} <span class="request-item-meta">${escHtml(inst.course)} · ${(inst.assignments || []).length}h now</span></span>
+                </label>
+                <input type="number" class="req-input rebalance-target" data-id="${escAttr(inst.id)}"
+                    value="${(inst.assignments || []).length}" min="0" step="1"
+                    aria-label="Target hours for ${escAttr(inst.name)}">
+            </div>`).join('');
+    }
+    const includeEl = document.getElementById('rebalance-include-empty');
+    if (includeEl) includeEl.checked = false;
+    const modal = document.getElementById('rebalance-modal');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    modal.classList.remove('hidden');
+    const closeBtn = modal.querySelector('.modal-close');
+    if (closeBtn) closeBtn.focus();
+}
+
+function closeRebalanceModal() {
+    const modal = document.getElementById('rebalance-modal');
+    if (modal) { modal.style.display = 'none'; modal.classList.add('hidden'); }
+    if (rebalanceReturnFocus && rebalanceReturnFocus.isConnected) rebalanceReturnFocus.focus();
+    rebalanceReturnFocus = null;
+}
+
+function reviewRebalance() {
+    const sch = window.scheduler;
+    const ids = [...document.querySelectorAll('.rebalance-person:checked')].map(el => el.value);
+    if (!ids.length) {
+        showToast('Select at least one staff member to rebalance.', 'error');
+        return;
+    }
+    const targetCounts = {};
+    document.querySelectorAll('.rebalance-target').forEach(input => {
+        if (ids.includes(input.dataset.id)) {
+            const n = Math.trunc(Number(input.value));
+            targetCounts[input.dataset.id] = Number.isFinite(n) ? Math.max(0, n) : 0;
+        }
+    });
+    const includeEmpty = !!document.getElementById('rebalance-include-empty')?.checked;
+    const names = ids.map(id => sch.findInstructor(id)?.name || id);
+    const req = sch.createChangeRequest({
+        type: 'group',
+        title: `Rebalance: ${names.join(', ')}`,
+        participants: ids,
+        groupTargetCounts: targetCounts,
+        includeEmpty,
+        groupCurrentSlots: ids.flatMap(id => {
+            const inst = sch.findInstructor(id);
+            return inst ? [...(inst.assignments || [])] : [];
+        })
+    });
+    closeRebalanceModal();
+    selectedRequestId = req.id;
+    editingRequest = req;
+    currentPlan = null;
+    currentCandidates = [];
+    openRequestsModal();
+    previewCurrentRequestPlan();
+    const area = document.getElementById('req-preview-area');
+    if (area) area.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
 // --- Manual Swap Logic ---
 function openSwapModal() {
     const modal = document.getElementById('swap-modal');
@@ -2845,91 +3121,8 @@ function renderScheduleSummary(state) {
     const alertArea = document.getElementById('schedule-alerts');
     if (!alertArea) return;
 
-    const { days, slots, slotsByDay, coreCourses } = state.config;
-    const allSlots = window.scheduler.getAllSlots ? window.scheduler.getAllSlots() : (slots || []);
-    const isSlotActive = (day, time) => {
-        const list = (slotsByDay && slotsByDay[day]) || slots || [];
-        return list.includes(time);
-    };
-
-    // Coverage gaps (missing core with no MRR)
-    let activeSlots = 0;
-    let gaps = 0;
-    const slotCounts = [];
-
-    allSlots.forEach(t => {
-        days.forEach(d => {
-            if (!isSlotActive(d, t)) return;
-            activeSlots++;
-            const entries = state.schedule[d]?.[t] || [];
-            slotCounts.push(entries.length);
-
-            if (coreCourses && coreCourses.length) {
-                const primaries = entries.filter(e => e.dataset ? e.dataset.mrr === 'false' : !e.isMRR).map(e => e.dataset ? e.dataset.course : e.course);
-                const normPrimaries = primaries.map(p => normalizeCourse(p));
-                const missing = coreCourses.filter(c => {
-                    const nc = normalizeCourse(c);
-                    return !normPrimaries.some(np => np.includes(nc) || nc.includes(np));
-                });
-                const hasMRR = entries.some(e => e.dataset ? e.dataset.mrr === 'true' : e.isMRR);
-                if (missing.length > 0 && !hasMRR) gaps++;
-            }
-        });
-    });
-
-    const coverageScore = activeSlots ? Math.max(0, Math.round(100 - (gaps / activeSlots) * 100)) : 100;
-
-    // Assignment completeness
-    const totalStaff = state.instructors.length || 1;
-    const fullyAssigned = state.instructors.filter(i => ((i.assignments || []).length) === (i.required || 0)).length;
-    const assignmentScore = Math.round((fullyAssigned / totalStaff) * 100);
-
-    // B2B satisfaction
-    let b2bTotal = 0;
-    let b2bSatisfied = 0;
-    const byDaySlots = (day) => (slotsByDay && slotsByDay[day]) || slots || [];
-
-    state.instructors.forEach(inst => {
-        const required = inst.required || 0;
-        const prefRaw = (inst.pref || "").trim().toLowerCase();
-        const wantsB2B = prefRaw.includes('yes');
-        const avoidsB2B = prefRaw.includes('no') && !prefRaw.includes('preference');
-        if (required <= 1 || !(wantsB2B || avoidsB2B)) return;
-
-        b2bTotal++;
-        const daysMap = {};
-        (inst.assignments || []).forEach(a => {
-            const [d, t] = a.split(' ');
-            (daysMap[d] = daysMap[d] || []).push(byDaySlots(d).indexOf(t));
-        });
-        let hasAdjacent = false;
-        Object.values(daysMap).forEach(idxs => {
-            idxs.sort((a, b) => a - b);
-            for (let i = 0; i < idxs.length - 1; i++) {
-                if (idxs[i + 1] - idxs[i] === 1) hasAdjacent = true;
-            }
-        });
-        if (wantsB2B && hasAdjacent) b2bSatisfied++;
-        if (avoidsB2B && !hasAdjacent) b2bSatisfied++;
-    });
-
-    const b2bScore = b2bTotal ? Math.round((b2bSatisfied / b2bTotal) * 100) : 100;
-
-    // Balance score (lower stddev = better)
-    let balanceScore = 100;
-    if (slotCounts.length > 0) {
-        const avg = slotCounts.reduce((a, b) => a + b, 0) / slotCounts.length;
-        const variance = slotCounts.reduce((a, b) => a + (b - avg) ** 2, 0) / slotCounts.length;
-        const stddev = Math.sqrt(variance);
-        balanceScore = Math.max(0, Math.round(100 - stddev * 25));
-    }
-
-    const overall = Math.round(
-        coverageScore * 0.4 +
-        assignmentScore * 0.3 +
-        b2bScore * 0.2 +
-        balanceScore * 0.1
-    );
+    const { overall, coverageScore, assignmentScore, b2bScore, balanceScore, gaps } =
+        window.scheduler.computeScheduleScore(state.schedule, state.instructors);
 
     let summary = document.getElementById('schedule-summary');
     if (!summary) {
@@ -2981,9 +3174,8 @@ function refreshGaps(state) {
     (state.config.days || []).forEach(day => {
         (window.scheduler.getSlotsForDay(day) || []).forEach(time => {
             const entries = state.schedule[day]?.[time] || [];
-            const missing = window.scheduler.getMissingCoreForEntries(entries);
-            const hasMRR = entries.some(e => e.isMRR);
-            if (missing.length > 0 && !hasMRR) {
+            const missing = [...new Set(window.scheduler.getMissingCoreForEntries(entries))];
+            if (window.scheduler.getCoverageDeficit(entries) > 0) {
                 totalGaps++;
                 const label = `${day} ${time}`;
                 gapDetails.push(`${label} (Missing: ${missing.join(', ')})`);
@@ -3472,6 +3664,10 @@ function initKeyboardSupport() {
             const fillModal = document.getElementById('fill-modal');
             if (isVisible(requestsModal)) { closeRequestsModal(); return; }
             if (isVisible(fillModal)) { closeFillModal(); return; }
+            const candidatesModal = document.getElementById('candidates-modal');
+            const rebalanceModal = document.getElementById('rebalance-modal');
+            if (isVisible(candidatesModal)) { closeCandidatesModal(); return; }
+            if (isVisible(rebalanceModal)) { closeRebalanceModal(); return; }
             if (isVisible(assignModal)) { closeAssignModal(); return; }
             if (isVisible(swapModal)) { closeSwapModal(); }
             return;
@@ -3481,6 +3677,8 @@ function initKeyboardSupport() {
         if (isVisible(confirmModal)) trapDialogTab(ev, confirmModal);
         else if (isVisible(requestsModal)) trapDialogTab(ev, requestsModal);
         else if (isVisible(fillModal)) trapDialogTab(ev, fillModal);
+        else if (isVisible(document.getElementById('candidates-modal'))) trapDialogTab(ev, document.getElementById('candidates-modal'));
+        else if (isVisible(document.getElementById('rebalance-modal'))) trapDialogTab(ev, document.getElementById('rebalance-modal'));
         else if (isVisible(assignModal)) trapDialogTab(ev, assignModal);
         else if (isVisible(swapModal)) trapDialogTab(ev, swapModal);
     });

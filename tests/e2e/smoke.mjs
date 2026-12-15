@@ -79,7 +79,16 @@ try {
   const previewCount = await page.$$eval('#preview-list .preview-item', els => els.length);
   assert(previewCount === 16, `sample roster loads into preview (${previewCount} instructors)`);
 
-  await page.click('#make-schedule-btn');
+  // Candidate schedules: generate three, pick a non-current one.
+  await page.click('#generate-candidates-btn');
+  await page.waitForSelector('#candidates-modal', { visible: true, timeout: 60000 });
+  const candidateCount = await page.$$eval('.candidate-card', els => els.length);
+  assert(candidateCount === 3, `candidate generation produces three schedules (${candidateCount})`);
+  await page.evaluate(() => {
+    document.querySelector('.candidate-use-btn:not([disabled])')?.click();
+  });
+  await new Promise(r => setTimeout(r, 400));
+  await page.evaluate(() => closeCandidatesModal());
   await page.waitForSelector('#schedule-stage', { visible: true, timeout: 30000 });
   await page.waitForFunction(
     () => document.querySelectorAll('#main-grid .staff-card[data-slot]').length > 0,
@@ -172,6 +181,37 @@ try {
   await page.waitForSelector('.req-rotation-row', { timeout: 5000 });
   const rowCount = await page.$$eval('.req-rotation-row', els => els.length);
   assert(rowCount === 2, `new direct request starts with two trade rows (${rowCount})`);
+  // Point the rows at a pair that is valid under preserved assignments
+  // (receiver must not already hold the target slot).
+  const directPair = await page.evaluate(() => {
+    const sch = window.scheduler;
+    const insts = [...sch.state.instructors].sort((a, b) => a.name.localeCompare(b.name));
+    for (const a of insts) {
+      for (const b of insts) {
+        if (a.id === b.id) continue;
+        for (const sa of [...a.assignments].sort()) {
+          for (const sb of [...b.assignments].sort()) {
+            if (sa !== sb && !a.assignments.includes(sb) && !b.assignments.includes(sa)) {
+              return { a: a.id, sa, b: b.id, sb };
+            }
+          }
+        }
+      }
+    }
+    return null;
+  });
+  assert(!!directPair, 'finds a valid direct-trade pair in the generated schedule');
+  await page.evaluate(pair => {
+    const rows = [...document.querySelectorAll('.req-rotation-row')];
+    const setRow = (row, instId, slotId) => {
+      const instSel = row.querySelector('.req-rot-instructor');
+      instSel.value = instId;
+      instSel.dispatchEvent(new Event('change', { bubbles: true }));
+      row.querySelector('.req-rot-slot').value = slotId;
+    };
+    setRow(rows[0], pair.a, pair.sa);
+    setRow(rows[1], pair.b, pair.sb);
+  }, directPair);
   await page.evaluate(() => document.querySelectorAll('.toast').forEach(t => t.remove()));
   await page.click('#req-preview-btn');
   await page.waitForSelector('#req-apply-btn', { timeout: 5000 });
@@ -194,23 +234,18 @@ try {
   const persistedValue = await page.evaluate(() =>
     document.querySelector('.req-rotation-row .req-rot-slot')?.value);
   assert(persistedValue === changedValue, `row edits persist across close/reopen (${persistedValue})`);
-  // Restore a valid pair (receiver must not already hold the target slot) and re-preview.
-  await page.evaluate(() => {
-    const sch = window.scheduler;
+  // Restore the valid pair (receiver must not already hold the target slot) and re-preview.
+  await page.evaluate(pair => {
     const rows = [...document.querySelectorAll('.req-rotation-row')];
-    const insts = rows.map(r => sch.findInstructor(r.querySelector('.req-rot-instructor').value));
-    outer: for (const sa of insts[0].assignments) {
-      for (const sb of insts[1].assignments) {
-        if (sa !== sb && !insts[0].assignments.includes(sb) && !insts[1].assignments.includes(sa)) {
-          const s0 = rows[0].querySelector('.req-rot-slot');
-          s0.value = sa; s0.dispatchEvent(new Event('change', { bubbles: true }));
-          const s1 = rows[1].querySelector('.req-rot-slot');
-          s1.value = sb; s1.dispatchEvent(new Event('change', { bubbles: true }));
-          break outer;
-        }
-      }
-    }
-  });
+    const setRow = (row, instId, slotId) => {
+      const instSel = row.querySelector('.req-rot-instructor');
+      instSel.value = instId;
+      instSel.dispatchEvent(new Event('change', { bubbles: true }));
+      row.querySelector('.req-rot-slot').value = slotId;
+    };
+    setRow(rows[0], pair.a, pair.sa);
+    setRow(rows[1], pair.b, pair.sb);
+  }, directPair);
   await page.evaluate(() => document.querySelectorAll('.toast').forEach(t => t.remove()));
   await page.click('#req-preview-btn');
   await page.waitForSelector('#req-apply-btn', { timeout: 5000 });
@@ -275,15 +310,6 @@ try {
     && txtResult.rows[1].name_last === 'Smith',
     `plain-text MRR list parses to roster rows (${JSON.stringify(txtResult.rows)})`);
 
-  // Starting from an empty roster clears any stale autosave draft.
-  await page.evaluate(() => {
-    localStorage.setItem('shiftHappensDraft.v1', '{"test":1}');
-    window.scheduler.startFromEmpty();
-  });
-  await new Promise(r => setTimeout(r, 900));
-  const autosaveCleared = await page.evaluate(() => localStorage.getItem('shiftHappensDraft.v1') === null);
-  assert(autosaveCleared, 'empty roster clears the autosaved draft');
-
   // MRR-only lists as CSV: headerless, generic-headered, and Dom-style headered.
   const csvVariants = await page.evaluate(async () => {
     const mk = (content, name) => new File([content], name, { type: 'text/csv' });
@@ -303,6 +329,69 @@ try {
   assert(csvVariants.domHeader.length === 1 && csvVariants.domHeader[0].name_last === 'Taylor'
     && Number(csvVariants.domHeader[0].hours) === 7,
     `Dom-style headered CSV MRR list parses (${JSON.stringify(csvVariants.domHeader)})`);
+
+  // Trade finder: locate a feasible (person, from-slot, desired-slot) via the
+  // engine, drive the finder UI with it, preview the found chain.
+  const finderTriple = await page.evaluate(() => {
+    const sch = window.scheduler;
+    const days = sch.state.config.days || [];
+    for (const inst of sch.state.instructors) {
+      for (const fromSlotId of [...(inst.assignments || [])].sort()) {
+        for (const day of days) {
+          for (const time of sch.getSlotsForDay(day)) {
+            const desiredSlotId = `${day} ${time}`;
+            if (desiredSlotId === fromSlotId || inst.assignments.includes(desiredSlotId)) continue;
+            const plans = sch.findTradeChain({ instructorId: inst.id, fromSlotId, desiredSlotId, maxPeople: 3 });
+            if (plans.length) return { instructorId: inst.id, fromSlotId, day, time };
+          }
+        }
+      }
+    }
+    return null;
+  });
+  assert(!!finderTriple, 'engine finds at least one feasible trade in the sample schedule');
+  await page.evaluate(() => openRequestsModal());
+  await page.waitForSelector('#requests-modal', { visible: true, timeout: 5000 });
+  await page.click('#requests-new-btn');
+  await page.evaluate(triple => {
+    const typeSel = document.getElementById('req-type');
+    typeSel.value = 'finder';
+    typeSel.dispatchEvent(new Event('change', { bubbles: true }));
+    const instSel = document.getElementById('req-finder-instructor');
+    instSel.value = triple.instructorId;
+    instSel.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('req-finder-slot').value = triple.fromSlotId;
+    const daySel = document.getElementById('req-finder-day');
+    daySel.value = triple.day;
+    daySel.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('req-finder-time').value = triple.time;
+  }, finderTriple);
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach(t => t.remove()));
+  await page.click('#req-preview-btn');
+  await page.waitForSelector('#req-apply-btn', { timeout: 10000 });
+  assert(true, 'trade finder preview renders an applicable chain');
+  await page.keyboard.press('Escape');
+  await new Promise(r => setTimeout(r, 200));
+
+  // Rebalance: pick everyone, review -> requests workspace shows a preview.
+  await page.evaluate(() => openRebalanceModal());
+  await page.waitForSelector('#rebalance-modal', { visible: true, timeout: 5000 });
+  const rebalanceRows = await page.$$eval('.rebalance-person', els => els.length);
+  assert(rebalanceRows > 0, `rebalance modal lists staff (${rebalanceRows})`);
+  await page.click('#rebalance-review-btn');
+  await page.waitForSelector('#req-apply-btn', { timeout: 15000 });
+  assert(true, 'rebalance review lands in the requests preview');
+  await page.keyboard.press('Escape');
+  await new Promise(r => setTimeout(r, 200));
+
+  // Starting from an empty roster clears any stale autosave draft.
+  await page.evaluate(() => {
+    localStorage.setItem('shiftHappensDraft.v1', '{"test":1}');
+    window.scheduler.startFromEmpty();
+  });
+  await new Promise(r => setTimeout(r, 900));
+  const autosaveCleared = await page.evaluate(() => localStorage.getItem('shiftHappensDraft.v1') === null);
+  assert(autosaveCleared, 'empty roster clears the autosaved draft');
 
   assert(pageErrors.length === 0, `no page errors (got: ${pageErrors.join(' | ') || 'none'})`);
   console.log('\nE2E PASS');

@@ -1394,3 +1394,156 @@ test('undo steps back exactly one action at a time across consecutive moves', ()
   scheduler.redo();
   assert.deepEqual([...scheduler.state.instructors[0].assignments], ['Mon 10:30']);
 });
+
+test('course coverage targets raise the missing count and MRR claims fill the deficit', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30'] });
+  scheduler.state.config.coreCourses = ['MA 16100'];
+  const primary = [{ name: 'P, Pat', course: 'MA 16100', isMRR: false }];
+  const mrr = { name: 'M, Meg', course: 'MRR', isMRR: true };
+
+  assert.deepEqual([...scheduler.getMissingCoreForEntries(primary)], []);
+  assert.deepEqual([...scheduler.getMissingCoreForEntries([])], ['MA 16100']);
+
+  scheduler.setCourseTarget('MA 16100', 2);
+  assert.deepEqual([...scheduler.getMissingCoreForEntries(primary)], ['MA 16100'],
+    'one primary is one short of a target of 2');
+  assert.deepEqual([...scheduler.getMissingCoreForEntries([])], ['MA 16100', 'MA 16100']);
+  assert.deepEqual([...scheduler.getMissingCoreForEntries([...primary, mrr])], ['MA 16100'],
+    'MRR covers one unit in claims list only via primary deficit');
+  assert.equal(scheduler.getCoverageDeficit([...primary, mrr]), 0);
+  assert.equal(scheduler.getCoverageDeficit(primary), 1);
+  assert.equal(scheduler.getCoverageDeficit([]), 2);
+
+  scheduler.setCourseTarget('MA 16100', 1);
+  assert.deepEqual([...scheduler.getMissingCoreForEntries(primary)], []);
+});
+
+test('slot staffing target and soft slot preferences shift placement scores', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30', '11:30'] });
+  scheduler.setRequiredCourses([]);
+  scheduler.state.instructors = [{
+    id: 'a', name: 'Pref, Pat', course: 'MA 16100', sections: 1, unavail: [],
+    isMRR: false, required: 1, pref: 'No preference',
+    preferredSlots: ['Mon 10:30'], avoidSlots: ['Mon 11:30'],
+    assignments: [], assigned: 0
+  }];
+  scheduler.state.schedule = { Mon: { '09:30': [{ instructorId: 'x', name: 'X, X', course: 'MA 16200', isMRR: false }], '10:30': [], '11:30': [] } };
+  const person = scheduler.state.instructors[0];
+
+  const base09 = scheduler.scorePlacement(person, 'Mon', '09:30'); // occupied: balance 25, diversity -80
+  const base10 = scheduler.scorePlacement(person, 'Mon', '10:30'); // empty + preferred
+  const base11 = scheduler.scorePlacement(person, 'Mon', '11:30'); // empty + avoided
+  assert.equal(base09, -55);
+  assert.equal(base11 - base10, 500, 'preferred (-250) vs avoided (+250) differ by exactly 500');
+
+  scheduler.setSlotTargetTotal(1);
+  assert.equal(scheduler.scorePlacement(person, 'Mon', '09:30'), base09 + 80,
+    'at-target slot: +80 over-target penalty step');
+  assert.equal(scheduler.scorePlacement(person, 'Mon', '10:30'), base10 - 40,
+    'below-target slot: -40 fill bonus (plus the preferred bonus already in base10)');
+});
+
+test('processSingleFile parses Preferred/Avoid columns with validation', async () => {
+  const scheduler = createScheduler();
+  await scheduler.processSingleFile([{
+    Instructor: 'Pref, Pat', Course: 'MA 16100', Sections: '1',
+    'Preferred Slots': 'Mon 09:30, Tue 99:99', 'Avoid Slots': 'Fri 12:30'
+  }]);
+  const pat = scheduler.state.instructors.find(i => i.name === 'Pref, Pat');
+  assert.deepEqual([...pat.preferredSlots], ['Mon 09:30']);
+  assert.deepEqual([...pat.avoidSlots], ['Fri 12:30']);
+  assert.ok(scheduler.state.importReport.singleFileIssues.some(m => m.includes('Tue 99:99')));
+});
+
+function tradeFinderFixture(scheduler) {
+  scheduler.setScheduleConfig(['Mon', 'Tue'], [], {
+    Mon: ['09:30', '10:30', '11:30'],
+    Tue: ['09:30']
+  });
+  scheduler.setRequiredCourses([]);
+  const mk = (id, name, slots, unavail = []) => ({
+    id, name, course: 'MA 16100', sections: slots.length, unavail, isMRR: false,
+    required: slots.length, pref: 'No preference', assignments: [...slots], assigned: slots.length
+  });
+  scheduler.state.instructors = [
+    mk('a', 'Aaa, Ann', ['Mon 09:30', 'Mon 11:30']),
+    mk('b', 'Bbb, Bob', ['Mon 10:30'], ['Mon 09:30']),
+    mk('c', 'Ccc, Cat', ['Tue 09:30'])
+  ];
+  const entry = (id, name) => ({ instructorId: id, name, course: 'MA 16100', isMRR: false });
+  scheduler.state.schedule = {
+    Mon: {
+      '09:30': [entry('a', 'Aaa, Ann')],
+      '10:30': [entry('b', 'Bbb, Bob')],
+      '11:30': [entry('a', 'Aaa, Ann')]
+    },
+    Tue: { '09:30': [entry('c', 'Ccc, Cat')] }
+  };
+  scheduler.saveHistory();
+  return scheduler.state.instructors;
+}
+
+test('findTradeChain finds a 3-person rotation when a direct swap is blocked', () => {
+  const scheduler = createScheduler();
+  tradeFinderFixture(scheduler);
+  // Ann wants Bob's Mon 10:30; Bob is unavailable at Ann's Mon 09:30, so a
+  // direct swap is infeasible. Bob can take Cat's Tue 09:30, Cat can take
+  // Ann's Mon 09:30: Ann <- Bob <- Cat <- Ann.
+  const plans = scheduler.findTradeChain({
+    instructorId: 'a', fromSlotId: 'Mon 09:30', desiredSlotId: 'Mon 10:30', maxPeople: 3
+  });
+  assert.ok(plans.length >= 1, scheduler.lastPlanError || 'expected a chain');
+  const plan = plans[0];
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(plan.assignmentsByInstructor).map(([k, v]) => [k, [...v].sort()])),
+    {
+      a: ['Mon 10:30', 'Mon 11:30'], // traded slot exchanged, other preserved
+      b: ['Tue 09:30'],
+      c: ['Mon 09:30']
+    });
+  assert.equal(plan.metrics.conflicts.length, 0);
+});
+
+test('findTradeChain returns a move for an empty desired slot and nothing when impossible', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30', '10:30', '11:30'] });
+  scheduler.setRequiredCourses([]);
+  scheduler.state.instructors = [{
+    id: 'a', name: 'Aaa, Ann', course: 'MA 16100', sections: 1, unavail: [],
+    isMRR: false, required: 1, pref: 'No preference', assignments: ['Mon 09:30'], assigned: 1
+  }];
+  scheduler.state.schedule = { Mon: { '09:30': [{ instructorId: 'a', name: 'Aaa, Ann', course: 'MA 16100', isMRR: false }], '10:30': [], '11:30': [] } };
+
+  const movePlans = scheduler.findTradeChain({ instructorId: 'a', fromSlotId: 'Mon 09:30', desiredSlotId: 'Mon 10:30' });
+  assert.equal(movePlans.length, 1);
+  assert.equal(movePlans[0].kind, 'move');
+  assert.deepEqual([...movePlans[0].assignmentsByInstructor.a], ['Mon 10:30']);
+
+  // Bob holds the desired slot and cannot take Ann's slot; nobody else exists.
+  scheduler.state.instructors.push({
+    id: 'b', name: 'Bbb, Bob', course: 'MA 16100', sections: 1, unavail: ['Mon 09:30'],
+    isMRR: false, required: 1, pref: 'No preference', assignments: ['Mon 11:30'], assigned: 1
+  });
+  scheduler.state.schedule.Mon['11:30'] = [{ instructorId: 'b', name: 'Bbb, Bob', course: 'MA 16100', isMRR: false }];
+  const none = scheduler.findTradeChain({ instructorId: 'a', fromSlotId: 'Mon 09:30', desiredSlotId: 'Mon 11:30', maxPeople: 2 });
+  assert.deepEqual([...none], []);
+  assert.match(scheduler.lastPlanError, /No trade chain/);
+});
+
+test('computeScheduleScore scores a perfectly covered single-slot schedule at 100', () => {
+  const scheduler = createScheduler();
+  scheduler.setScheduleConfig(['Mon'], [], { Mon: ['09:30'] });
+  scheduler.setRequiredCourses(['MA 16100']);
+  const inst = [{
+    id: 'a', name: 'Aaa, Ann', course: 'MA 16100', sections: 1, unavail: [],
+    isMRR: false, required: 1, pref: 'No preference', assignments: ['Mon 09:30'], assigned: 1
+  }];
+  const schedule = { Mon: { '09:30': [{ instructorId: 'a', name: 'Aaa, Ann', course: 'MA 16100', isMRR: false }] } };
+  const score = scheduler.computeScheduleScore(schedule, inst);
+  assert.deepEqual({ ...score }, {
+    overall: 100, coverageScore: 100, assignmentScore: 100,
+    b2bScore: 100, balanceScore: 100, gaps: 0, activeSlots: 1
+  });
+});

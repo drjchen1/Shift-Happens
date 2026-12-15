@@ -151,7 +151,12 @@ All three converge on `state.instructors` + `ensureInstructorIds()` +
      instead reject any move that would leave a slot's required courses
      uncovered without MRR cover;
    - back-to-back: bonus/penalty if the slot is adjacent to an existing
-     assignment that day, per the instructor's preference.
+     assignment that day, per the instructor's preference;
+   - soft staffing targets: bonus for filling a slot below its ideal total
+     (`slotTargetTotal`), penalty past it, and the coverage bonus already
+     accounts for per-course coverage counts (`courseTargets`, default 1)
+     via the target-repeated missing list;
+   - soft per-person preferred/avoid slots (±250).
    
    The four preset strategies (Balanced, Staff Preference Focus, Even Room
    Load, Subject Coverage Focus) and per-dimension pills map to numeric
@@ -232,7 +237,7 @@ applied / rejected), search/filter, and a type-specific editor.
   Applied plans append to `state.changeLog`. Plans survive in session JSON
   (older sessions default to empty); the autosave blanks request notes.
 
-Additional helpers: **CSV import/export** of requests (`ui.js`, participants
+Additional helpers: **trade finder** (`findTradeChain` — DFS over taker/giver chains up to a people cap, availability-feasible only, ranked by plan quality; surfaced as a request type and as a plain move when the desired slot is empty), **candidate schedules** (three preset generations scored by `computeScheduleScore` — the same formula as the ribbon — with the best pre-loaded and the rest switchable), and **rebalance** (creates an ad-hoc group request from a post-generation selection modal, reusing the whole preview/apply/log path). **CSV import/export** of requests (`ui.js`, participants
 resolved by exact name/ID, unknown staff rows skipped and counted),
 `getFillCandidates(slotId)` powering the click-an-empty-slot finder
 (available staff ranked by `scorePlacement`, unavailable staff last behind

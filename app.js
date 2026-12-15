@@ -86,6 +86,8 @@ class ShiftHappensScheduler {
                 customCoreCourses: [],
                 selectedCoreCourses: null, // null = auto-detect from data; Array = user explicit selection
                 coreCourses: [], // Active required core courses found/selected for coverage
+                courseTargets: {}, // Desired coverage count per core course per slot (soft, default 1)
+                slotTargetTotal: null, // Desired total staff per slot (soft preference, null = off)
                 weights: {
                     preset: 'balanced',
                     backToBack: 'high',
@@ -243,6 +245,19 @@ class ShiftHappensScheduler {
         if (person.pref === 'Yes' && hasAdjacent && weights.b2bYesBonus > 0) score -= weights.b2bYesBonus;
         else if (person.pref === 'No' && hasAdjacent && weights.b2bNoPenalty > 0) score += weights.b2bNoPenalty;
 
+        // Soft staffing target for the slot (preference, not a cap): reward
+        // filling toward the target, penalize piling past it.
+        const slotTarget = Number(this.state.config.slotTargetTotal);
+        if (Number.isFinite(slotTarget) && this.state.config.slotTargetTotal != null) {
+            if (entries.length < slotTarget) score -= 40;
+            else score += 80 * (entries.length - slotTarget + 1);
+        }
+
+        // Soft per-person slot preferences (preferred/avoid are distinct
+        // from hard unavailability, which is always excluded beforehand).
+        if ((person.preferredSlots || []).includes(`${d} ${t}`)) score -= 250;
+        if ((person.avoidSlots || []).includes(`${d} ${t}`)) score += 250;
+
         return score;
     }
 
@@ -309,7 +324,7 @@ class ShiftHappensScheduler {
         const req = {
             id,
             title: String(data.title || ''),
-            type: ['direct', 'cycle', 'group'].includes(data.type) ? data.type : 'direct',
+            type: ['direct', 'cycle', 'group', 'finder'].includes(data.type) ? data.type : 'direct',
             status: ['new', 'reviewing', 'applied', 'rejected'].includes(data.status) ? data.status : 'new',
             participants: Array.isArray(data.participants) ? [...data.participants] : [],
             entries: Array.isArray(data.entries)
@@ -345,7 +360,7 @@ class ShiftHappensScheduler {
             (this.state.config.days || []).forEach(day => {
                 this.getSlotsForDay(day).forEach(time => {
                     const entries = (scheduleObj[day] && scheduleObj[day][time]) || [];
-                    if (this.getMissingCoreForEntries(entries).length && !entries.some(e => e.isMRR)) {
+                    if (this.getCoverageDeficit(entries) > 0) {
                         gaps++;
                         gapSlots.push(`${day} ${time}`);
                     }
@@ -713,6 +728,8 @@ class ShiftHappensScheduler {
                     entries, assignments: planned.get(inst.id), includeCoverage: true
                 });
                 if ((preferredById[inst.id] || []).includes(slotId)) score -= 5000;
+                if ((inst.preferredSlots || []).includes(slotId)) score -= 250;
+                if ((inst.avoidSlots || []).includes(slotId)) score += 250;
                 // A reshuffle should actually rearrange: reward moving to a
                 // slot the person does not already hold.
                 if (!(inst.assignments || []).includes(slotId)) score -= 120;
@@ -760,13 +777,19 @@ class ShiftHappensScheduler {
                             includeCoverage: false
                         });
                         if ((preferredById[inst.id] || []).includes(slotId)) total -= 5000;
+                        if ((inst.preferredSlots || []).includes(slotId)) total -= 250;
+                        if ((inst.avoidSlots || []).includes(slotId)) total += 250;
                         if (!(inst.assignments || []).includes(slotId)) total -= 120;
                     });
                 });
                 return total;
             };
 
-            for (let pass = 0; pass < 2; pass++) {
+            // Local improvement re-scores the whole plan per tentative move,
+            // so only run it for small groups (the common case); large
+            // selections rely on the greedy construction alone.
+            const totalPlanned = participants.reduce((sum, p) => sum + (planned.get(p.id) || []).length, 0);
+            for (let pass = 0; pass < (totalPlanned <= 24 ? 2 : 0); pass++) {
                 let improved = false;
                 const current = planTotal();
                 // Moves to unused pool slots first (matters when the pool is
@@ -943,6 +966,193 @@ class ShiftHappensScheduler {
             removed: removedKept.sort(bySlot),
             moved: moved.sort((a, b) => a.fromSlotId.localeCompare(b.fromSlotId))
         };
+    }
+
+
+    // Desired coverage count per required course per slot (soft target,
+    // default 1). Stored on config so sessions carry it.
+    setCourseTarget(course, value) {
+        const clean = String(course || '').trim();
+        if (!clean) return;
+        if (!this.state.config.courseTargets || typeof this.state.config.courseTargets !== 'object') {
+            this.state.config.courseTargets = {};
+        }
+        const n = Math.trunc(Number(value));
+        if (!Number.isFinite(n) || n <= 1) delete this.state.config.courseTargets[clean];
+        else this.state.config.courseTargets[clean] = Math.min(9, n);
+    }
+
+    getCourseTarget(course) {
+        const targets = this.state.config.courseTargets || {};
+        const n = Number(targets[course]);
+        return Number.isFinite(n) && n > 1 ? Math.trunc(n) : 1;
+    }
+
+    // Desired total staff per slot (soft preference, not a cap). null = off.
+    setSlotTargetTotal(value) {
+        if (value === '' || value == null) { this.state.config.slotTargetTotal = null; return; }
+        const n = Math.trunc(Number(value));
+        this.state.config.slotTargetTotal = Number.isFinite(n) && n >= 0 ? Math.min(99, n) : null;
+    }
+
+    // Composite schedule score (the metric shown in the score ribbon),
+    // computed from an arbitrary schedule + instructor list so candidate
+    // schedules can be scored before being applied. Mirrors the UI formula:
+    // Coverage 40%, Completeness 30%, B2B 20%, Balance 10%.
+    computeScheduleScore(scheduleObj, instructorsList) {
+        const days = this.state.config.days || [];
+        const slotsByDay = this.state.config.slotsByDay || {};
+        const allSlots = this.getAllSlots();
+        const isSlotActive = (day, time) => (((slotsByDay || {})[day]) || this.state.config.slots || []).includes(time);
+
+        let activeSlots = 0;
+        let gaps = 0;
+        const slotCounts = [];
+        allSlots.forEach(t => {
+            days.forEach(d => {
+                if (!isSlotActive(d, t)) return;
+                activeSlots++;
+                const entries = (scheduleObj && scheduleObj[d] && scheduleObj[d][t]) || [];
+                slotCounts.push(entries.length);
+                if (this.getCoverageDeficit(entries) > 0) gaps++;
+            });
+        });
+        const coverageScore = activeSlots ? Math.max(0, Math.round(100 - (gaps / activeSlots) * 100)) : 100;
+
+        const list = instructorsList || this.state.instructors || [];
+        const totalStaff = list.length || 1;
+        const fullyAssigned = list.filter(i => (i.assignments || []).length === (i.required || 0)).length;
+        const assignmentScore = Math.round((fullyAssigned / totalStaff) * 100);
+
+        let b2bTotal = 0;
+        let b2bSatisfied = 0;
+        const byDaySlots = day => (slotsByDay && slotsByDay[day]) || this.state.config.slots || [];
+        list.forEach(inst => {
+            const required = inst.required || 0;
+            const prefRaw = (inst.pref || '').trim().toLowerCase();
+            const wantsB2B = prefRaw.includes('yes');
+            const avoidsB2B = prefRaw.includes('no') && !prefRaw.includes('preference');
+            if (required <= 1 || !(wantsB2B || avoidsB2B)) return;
+            b2bTotal++;
+            const daysMap = {};
+            (inst.assignments || []).forEach(a => {
+                const [d, t] = a.split(' ');
+                (daysMap[d] = daysMap[d] || []).push(byDaySlots(d).indexOf(t));
+            });
+            let hasAdjacent = false;
+            Object.values(daysMap).forEach(idxs => {
+                idxs.sort((a, b) => a - b);
+                for (let i = 0; i < idxs.length - 1; i++) {
+                    if (idxs[i + 1] - idxs[i] === 1) hasAdjacent = true;
+                }
+            });
+            if (wantsB2B && hasAdjacent) b2bSatisfied++;
+            if (avoidsB2B && !hasAdjacent) b2bSatisfied++;
+        });
+        const b2bScore = b2bTotal ? Math.round((b2bSatisfied / b2bTotal) * 100) : 100;
+
+        let balanceScore = 100;
+        if (slotCounts.length > 0) {
+            const avg = slotCounts.reduce((a, b) => a + b, 0) / slotCounts.length;
+            const variance = slotCounts.reduce((a, b) => a + (b - avg) ** 2, 0) / slotCounts.length;
+            balanceScore = Math.max(0, Math.round(100 - Math.sqrt(variance) * 25));
+        }
+
+        const overall = Math.round(
+            coverageScore * 0.4 + assignmentScore * 0.3 + b2bScore * 0.2 + balanceScore * 0.1);
+        return { overall, coverageScore, assignmentScore, b2bScore, balanceScore, gaps, activeSlots };
+    }
+
+    // Find trade chains that get `instructorId` into `desiredSlotId` by giving
+    // up `fromSlotId`: a direct swap, a multi-way rotation, or a plain move
+    // when the desired slot is empty. Only availability-feasible chains are
+    // suggested (no unavailable targets); course-mismatch notes/warnings
+    // still come from buildRotationPlan. Returns up to 3 plans, best first.
+    findTradeChain(options = {}) {
+        this.lastPlanError = null;
+        const target = this.findInstructor(options.instructorId);
+        const fromSlotId = String(options.fromSlotId || '').trim();
+        const desiredSlotId = String(options.desiredSlotId || '').trim();
+        if (!target) { this.lastPlanError = 'Pick a staff member first.'; return []; }
+        if (!(target.assignments || []).includes(fromSlotId)) {
+            this.lastPlanError = `${target.name} is not currently assigned to ${fromSlotId}.`;
+            return [];
+        }
+        const [dd, dt] = desiredSlotId.split(' ');
+        if (!this.state.schedule[dd] || !Array.isArray(this.state.schedule[dd][dt])) {
+            this.lastPlanError = `${desiredSlotId} is not an active slot.`;
+            return [];
+        }
+        if (fromSlotId === desiredSlotId) { this.lastPlanError = 'That is the slot they already hold.'; return []; }
+        if ((target.assignments || []).includes(desiredSlotId)) {
+            this.lastPlanError = `${target.name} already holds ${desiredSlotId}.`;
+            return [];
+        }
+
+        // Empty desired slot: a plain move (all other assignments preserved).
+        if (!this.state.schedule[dd][dt].length) {
+            const plan = this.buildAssignmentPlan({
+                requestId: options.requestId || null,
+                title: options.title || '',
+                kind: 'move',
+                assignmentsByInstructor: {
+                    [target.id]: (target.assignments || []).map(s => s === fromSlotId ? desiredSlotId : s)
+                }
+            });
+            if (plan) plan.entries = [{ instructorId: target.id, slotId: fromSlotId }];
+            return plan ? [plan] : [];
+        }
+
+        const maxPeople = Math.max(2, Math.trunc(Number(options.maxPeople) || 4));
+        const maxGivers = maxPeople - 1;
+        const canReceive = (inst, slotId) =>
+            !!slotId && !(inst.assignments || []).includes(slotId) && !(inst.unavail || []).includes(slotId);
+        if (!canReceive(target, desiredSlotId)) {
+            this.lastPlanError = `${target.name} is unavailable at ${desiredSlotId}.`;
+            return [];
+        }
+
+        const initialGivers = [...new Set(
+            this.state.schedule[dd][dt].map(e => e.instructorId || e.name)
+        )].map(idOrName => this.findInstructor(idOrName)).filter(Boolean);
+
+        const results = [];
+        let explored = 0;
+        const CAP = 8000;
+        const search = (persons, slots) => {
+            if (results.length >= 10 || explored++ > CAP) return;
+            const giver = persons[persons.length - 1];
+            // Termination: the last giver can take the target's traded slot,
+            // closing the rotation.
+            if (canReceive(giver, fromSlotId)) {
+                const entries = persons.map((person, i) => ({ instructorId: person.id, slotId: slots[i] }));
+                const plan = this.buildRotationPlan({
+                    requestId: options.requestId || null,
+                    title: options.title || '',
+                    entries
+                });
+                if (plan) { plan.entries = entries; results.push(plan); }
+                if (results.length >= 10) return;
+            }
+            if (persons.length - 1 >= maxGivers) return;
+            for (const next of this.state.instructors || []) {
+                if (persons.some(p => p.id === next.id)) continue;
+                for (const slotId of next.assignments || []) {
+                    if (!canReceive(giver, slotId)) continue;
+                    search([...persons, next], [...slots, slotId]);
+                    if (results.length >= 10 || explored > CAP) return;
+                }
+            }
+        };
+        initialGivers.forEach(giver => search([target, giver], [fromSlotId, desiredSlotId]));
+
+        results.sort((a, b) =>
+            ((a.metrics ? a.metrics.qualityDelta : 0) - (b.metrics ? b.metrics.qualityDelta : 0))
+            || a.entries.length - b.entries.length);
+        if (!results.length) {
+            this.lastPlanError = `No trade chain of up to ${maxPeople} people gets ${target.name} into ${desiredSlotId} without unavailable-time assignments.`;
+        }
+        return results.slice(0, 3);
     }
 
 
@@ -1304,6 +1514,9 @@ class ShiftHappensScheduler {
         }
     }
 
+    // Courses (repeated by any shortfall vs. their coverage target) that no
+    // *primary* instructor in the slot teaches. MRR coverage is claimed from
+    // this list, so it deliberately ignores MRR entries present.
     getMissingCoreForEntries(entries) {
         const coreCourses = this.state.config.coreCourses || [];
         if (!coreCourses.length) return [];
@@ -1313,14 +1526,37 @@ class ShiftHappensScheduler {
         // substring checks would otherwise let a blank course "cover" all.
         const normPrimaries = primaries.map(p => this.normalizeCourse(p)).filter(Boolean);
 
-        const missing = coreCourses.filter(core => {
+        const missing = [];
+        coreCourses.forEach(core => {
             const nc = this.normalizeCourse(core);
-            return nc && !normPrimaries.some(np => np.includes(nc) || nc.includes(np));
-        }).filter(core => this.normalizeCourse(core));
+            if (!nc) return;
+            const primaryCount = normPrimaries.filter(np => np.includes(nc) || nc.includes(np)).length;
+            const deficit = this.getCourseTarget(core) - primaryCount;
+            for (let i = 0; i < deficit; i++) missing.push(core);
+        });
 
         return missing.sort((a, b) =>
             String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' })
         );
+    }
+
+    // Uncovered (course, target) units in a slot after counting both primary
+    // instructors and MRR staff (each MRR covers one unit). Zero = the slot
+    // meets every course target.
+    getCoverageDeficit(entries) {
+        const coreCourses = this.state.config.coreCourses || [];
+        if (!coreCourses.length) return 0;
+        const normPrimaries = entries.filter(e => !e.isMRR)
+            .map(e => this.normalizeCourse(e.course)).filter(Boolean);
+        const mrrCount = entries.filter(e => e.isMRR).length;
+        let deficit = 0;
+        coreCourses.forEach(core => {
+            const nc = this.normalizeCourse(core);
+            if (!nc) return;
+            const primaryCount = normPrimaries.filter(np => np.includes(nc) || nc.includes(np)).length;
+            deficit += Math.max(0, this.getCourseTarget(core) - (primaryCount + mrrCount));
+        });
+        return deficit;
     }
 
     assignToSlot(person, slotId) {
@@ -1386,59 +1622,68 @@ class ShiftHappensScheduler {
         const mrrStaff = this.state.instructors.filter(i => i.isMRR);
         if (!mrrStaff.length) return;
 
-        const slotsNeedingMRR = [];
-        for (const d of this.state.config.days) {
-            for (const t of this.getSlotsForDay(d)) {
-                const entries = this.state.schedule[d]?.[t] || [];
-                const missing = this.getMissingCoreForEntries(entries);
-                const hasMRR = entries.some(e => e.isMRR);
-                if (missing.length > 0 && !hasMRR) slotsNeedingMRR.push(`${d} ${t}`);
-            }
-        }
-
         const canUse = (person, slotId) => !person.unavail.includes(slotId) && !person.assignments.includes(slotId);
 
-        for (const slotId of slotsNeedingMRR) {
-            let placed = false;
-
-            // 1) Use unassigned MRR capacity first
-            const available = mrrStaff
-                .filter(p => p.assigned < p.required && canUse(p, slotId))
-                .sort((a, b) => (b.required - b.assigned) - (a.required - a.assigned));
-
-            if (available.length) {
-                this.assignToSlot(available[0], slotId);
-                placed = true;
+        // Multiple passes so coverage targets above 1 can be met by more
+        // than one MRR person in the same slot.
+        for (let pass = 0; pass < 3; pass++) {
+            const slotsNeedingMRR = [];
+            for (const d of this.state.config.days) {
+                for (const t of this.getSlotsForDay(d)) {
+                    const entries = this.state.schedule[d]?.[t] || [];
+                    // Deficit-aware: primary + MRR coverage vs. targets.
+                    if (this.getCoverageDeficit(entries) > 0) slotsNeedingMRR.push(`${d} ${t}`);
+                }
             }
+            if (!slotsNeedingMRR.length) break;
+            let placedAny = false;
 
-            if (placed) continue;
+            for (const slotId of slotsNeedingMRR) {
+                let placed = false;
 
-            // 2) Move an existing MRR from a slot that doesn't need them
-            let bestMove = null;
-            for (const mrr of mrrStaff) {
-                for (const fromSlot of mrr.assignments) {
-                    if (fromSlot === slotId) continue;
+                // 1) Use unassigned MRR capacity first
+                const available = mrrStaff
+                    .filter(p2 => p2.assigned < p2.required && canUse(p2, slotId))
+                    .sort((a, b) => (b.required - b.assigned) - (a.required - a.assigned));
 
-                    const [fd, ft] = fromSlot.split(' ');
-                    const entries = this.state.schedule[fd]?.[ft] || [];
-                    const missing = this.getMissingCoreForEntries(entries);
-                    const hasOtherMRR = entries.filter(e => e.isMRR).length > 1;
+                if (available.length) {
+                    this.assignToSlot(available[0], slotId);
+                    placed = true;
+                    placedAny = true;
+                }
 
-                    // Only move if the origin slot has no missing core courses OR has another MRR to cover
-                    if (missing.length === 0 || hasOtherMRR) {
-                        if (canUse(mrr, slotId)) {
-                            bestMove = { mrr, fromSlot };
-                            break;
+                if (placed) continue;
+
+                // 2) Move an existing MRR from a slot that doesn't need them
+                let bestMove = null;
+                for (const mrr of mrrStaff) {
+                    for (const fromSlot of mrr.assignments) {
+                        if (fromSlot === slotId) continue;
+
+                        const [fd, ft] = fromSlot.split(' ');
+                        const entries = this.state.schedule[fd]?.[ft] || [];
+                        const missing = this.getMissingCoreForEntries(entries);
+                        const hasOtherMRR = entries.filter(e => e.isMRR).length > 1;
+
+                        // Only move if the origin slot meets its coverage
+                        // targets without this person OR has another MRR.
+                        if (missing.length === 0 || hasOtherMRR) {
+                            if (canUse(mrr, slotId)) {
+                                bestMove = { mrr, fromSlot };
+                                break;
+                            }
                         }
                     }
+                    if (bestMove) break;
                 }
-                if (bestMove) break;
-            }
 
-            if (bestMove) {
-                this.unassignFromSlot(bestMove.mrr, bestMove.fromSlot);
-                this.assignToSlot(bestMove.mrr, slotId);
+                if (bestMove) {
+                    this.unassignFromSlot(bestMove.mrr, bestMove.fromSlot);
+                    this.assignToSlot(bestMove.mrr, slotId);
+                    placedAny = true;
+                }
             }
+            if (!placedAny) break;
         }
     }
 
@@ -1899,6 +2144,17 @@ class ShiftHappensScheduler {
             inst.pref = this.normalizePref(value);
             return;
         }
+        if (field === 'preferredSlots' || field === 'avoidSlots') {
+            const tokens = Array.isArray(value)
+                ? value
+                : String(value || '').split(/[,;]+/).map(x => x.trim()).filter(Boolean);
+            const slotPattern = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\d{2}):(\d{2})$/;
+            inst[field] = tokens.filter(token => {
+                const m = slotPattern.exec(token);
+                return m && Number(m[2]) <= 23 && Number(m[3]) <= 59;
+            });
+            return;
+        }
         inst[field] = value;
     }
 
@@ -2014,6 +2270,19 @@ class ShiftHappensScheduler {
                 issues.push(`${name}: invalid Sections value "${sectionsRaw}" — treated as 0.`);
             }
 
+            const slotTokenOk = token => {
+                const m = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\d{2}):(\d{2})$/.exec(token);
+                return !!m && Number(m[2]) <= 23 && Number(m[3]) <= 59;
+            };
+            const parseSlotColumn = (raw, label) => {
+                const toks = raw ? String(raw).split(',').map(x => x.trim()).filter(Boolean) : [];
+                const valid = toks.filter(slotTokenOk);
+                const bad = toks.filter(x => !slotTokenOk(x));
+                if (bad.length) issues.push(`${name}: unrecognized ${label} entries (${bad.join(', ')}) — ignored.`);
+                return valid;
+            };
+            const preferredSlots = parseSlotColumn(row['Preferred Slots'] || row['Preferred'] || '', 'preferred');
+            const avoidSlots = parseSlotColumn(row['Avoid Slots'] || row['Avoid'] || '', 'avoid');
             const unavailRaw = row['Total Unavailability'] || row.unavailability || "";
             const tokens = unavailRaw ? String(unavailRaw).split(',').map(x => x.trim()).filter(Boolean) : [];
             const slotPattern = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\d{2}):(\d{2})$/;
@@ -2034,6 +2303,8 @@ class ShiftHappensScheduler {
                 unavail,
                 isMRR: String(row.Course || row.course || '').trim().toUpperCase().startsWith('MRR'),
                 required: sectionsOk ? sectionsNum : 0,
+                preferredSlots,
+                avoidSlots,
                 pref: this.normalizePref(row['Back-to-Back Preference'] || row.pref || ""),
                 assignments: []
             });
@@ -2096,13 +2367,15 @@ class ShiftHappensScheduler {
     }
 
     generateCSV() {
-        const headers = ["Instructor", "Course", "Sections", "Back-to-Back Preference", "Total Unavailability"];
+        const headers = ["Instructor", "Course", "Sections", "Back-to-Back Preference", "Total Unavailability", "Preferred Slots", "Avoid Slots"];
         const rows = this.state.instructors.map(inst => [
             inst.name,
             inst.course,
             inst.required,
             inst.pref,
-            (inst.unavail || []).join(', ')
+            (inst.unavail || []).join(', '),
+            (inst.preferredSlots || []).join(', '),
+            (inst.avoidSlots || []).join(', ')
         ]);
 
         const quote = cell => `"${String(cell == null ? '' : cell).replace(/"/g, '""')}"`;
